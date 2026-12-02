@@ -90,6 +90,7 @@ typedef struct {
     u8   press_square;
     u8   press_l1;
     u8   press_r1;
+    u8   touch_triggers;    /* trigger_l2/r2 hold the touch pad's analog pedals: keep them */
 } PadHostState;
 
 static int           s_pad_initialized = 0;
@@ -1242,6 +1243,16 @@ void cellPad_set_touch_state(int on, unsigned buttons, unsigned lx, unsigned ly,
     __atomic_store_n(&s_touch_word, w, __ATOMIC_RELEASE);
 }
 
+/* Analog L2/R2 from the touch pad (racing pedals: the higher the finger, the
+ * harder). l2 | r2 << 8, bit 16 set once the shell sends them. A shell that
+ * never calls this keeps full presses. Not a cell* name: no HLE NID. */
+static unsigned s_touch_triggers;
+
+void ps3recomp_pad_set_touch_triggers(unsigned l2, unsigned r2)
+{
+    __atomic_store_n(&s_touch_triggers, (1u << 16) | ((r2 & 255u) << 8) | (l2 & 255u), __ATOMIC_RELEASE);
+}
+
 static u8 pad_touch_axis(u8 pad, u8 touch)
 {
     const int dp = (int)pad - 128, dt = (int)touch - 128;
@@ -1251,8 +1262,9 @@ static u8 pad_touch_axis(u8 pad, u8 touch)
 static void pad_merge_touch(void)
 {
     const unsigned long long w = __atomic_load_n(&s_touch_word, __ATOMIC_ACQUIRE);
-    if (!(w >> 63)) return;
     PadHostState* hs = &s_host_state[0];
+    hs->touch_triggers = 0;
+    if (!(w >> 63)) return;
     const u16 tb = (u16)(w >> 32);
     if (!hs->connected) {
         hs->connected = 1; hs->buttons = 0;
@@ -1267,8 +1279,17 @@ static void pad_merge_touch(void)
     hs->analog_ly = pad_touch_axis(hs->analog_ly, (u8)(w >> 16));
     hs->analog_rx = pad_touch_axis(hs->analog_rx, (u8)(w >> 8));
     hs->analog_ry = pad_touch_axis(hs->analog_ry, (u8)w);
-    if (tb & CELL_PAD_CTRL_L2) hs->trigger_l2 = 255;
-    if (tb & CELL_PAD_CTRL_R2) hs->trigger_r2 = 255;
+    const unsigned tt = __atomic_load_n(&s_touch_triggers, __ATOMIC_ACQUIRE);
+    if (tt >> 16) {
+        /* 26 (10 %): the pedal's lightest press, if the buttons arrived before their pressure */
+        const u8 l2 = (u8)tt ? (u8)tt : 26, r2 = (u8)(tt >> 8) ? (u8)(tt >> 8) : 26;
+        if ((tb & CELL_PAD_CTRL_L2) && l2 > hs->trigger_l2) hs->trigger_l2 = l2;
+        if ((tb & CELL_PAD_CTRL_R2) && r2 > hs->trigger_r2) hs->trigger_r2 = r2;
+        hs->touch_triggers = (tb & (CELL_PAD_CTRL_L2 | CELL_PAD_CTRL_R2)) != 0;
+    } else {
+        if (tb & CELL_PAD_CTRL_L2) hs->trigger_l2 = 255;
+        if (tb & CELL_PAD_CTRL_R2) hs->trigger_r2 = 255;
+    }
     if (tb & CELL_PAD_CTRL_UP)       hs->press_up       = 255;
     if (tb & CELL_PAD_CTRL_DOWN)     hs->press_down     = 255;
     if (tb & CELL_PAD_CTRL_LEFT)     hs->press_left     = 255;
@@ -1376,6 +1397,7 @@ void cellPad_set_touch_state(int on, unsigned buttons, unsigned lx, unsigned ly,
 {
     (void)on; (void)buttons; (void)lx; (void)ly; (void)rx; (void)ry;
 }
+void ps3recomp_pad_set_touch_triggers(unsigned l2, unsigned r2) { (void)l2; (void)r2; }
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -2255,9 +2277,12 @@ skip_inject: ;
             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x08, CELL_PAD_BTN_OFFSET_PRESS_R1 },
             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x01, CELL_PAD_BTN_OFFSET_PRESS_L2 },
             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x02, CELL_PAD_BTN_OFFSET_PRESS_R2 } };
-        for (unsigned k = 0; k < sizeof pm / sizeof pm[0]; k++)
+        for (unsigned k = 0; k < sizeof pm / sizeof pm[0]; k++) {
+            if (hs->touch_triggers && (pm[k].off == CELL_PAD_BTN_OFFSET_PRESS_L2 ||
+                                       pm[k].off == CELL_PAD_BTN_OFFSET_PRESS_R2)) continue;   /* analog pedals */
             if ((data->button[pm[k].word] & pm[k].bit) && data->button[pm[k].off] < 255)
                 data->button[pm[k].off] = 255;
+        }
     }
 
     /* Sensor data (only meaningful if SENSOR_ON) */
