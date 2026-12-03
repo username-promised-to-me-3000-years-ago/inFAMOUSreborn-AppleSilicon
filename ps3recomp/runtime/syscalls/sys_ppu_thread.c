@@ -1389,6 +1389,11 @@ typedef struct ps3_fz_rec {
 #define FZ_MAXT 64
 static ps3_fz_rec s_fz[FZ_MAXT];
 static uint32_t s_fz_rep_seq[FZ_MAXT];
+#if defined(__APPLE__)
+/* Guest stack pointer (r1) at the call each thread is in (NFS freeze-dump-file port): the dump walks the
+ * guest back chain from it, so a thread that polls in a loop shows which caller waits, not only the helper. */
+static volatile uint32_t s_fz_sp[FZ_MAXT];
+#endif
 static volatile long s_fz_on = -1;
 static volatile long s_fz_spurs_req = 0;
 extern const char* g_hle_inflight[64];       /* ppu_hle.cpp */
@@ -1669,6 +1674,9 @@ void ps3_fz_enter(ppu_context* ctx, uint32_t kind, uint32_t num, void* vsave)
     if (!s_fz_t0_ms) fz_start_watch();
     ps3_fz_rec* r = &s_fz[tid];
     *save = *r;
+#if defined(__APPLE__)
+    s_fz_sp[tid] = (uint32_t)ctx->gpr[1];
+#endif
     ps3_fz_rec n;
     n.kind = 0; n.num = num; n.lr = (uint32_t)ctx->lr; n.seq = r->seq + 1;
     for (int i = 0; i < 5; i++) n.a[i] = (uint32_t)ctx->gpr[3 + i];
@@ -1815,6 +1823,22 @@ static void fz_dump(const char* why)
         else
             fprintf(stderr, "[FREEZE]  tid %2d %-26.26s prio %4d: running guest code (last call site 0x%08X)\n",
                     tid, fz_tname(tid), prio, pc);
+#if defined(__APPLE__)
+        if (r.kind) {   /* guest back chain: frame word +4 = caller's frame, caller frame +20 = return address */
+            char st[256]; int o = 0; uint32_t sp = s_fz_sp[tid];
+            /* Only the regions vm_init always maps: the stack region (0xD0000000) and main memory. */
+#define FZ_SP_OK(a) (((a) >= 0xD0000000u && (a) < 0xDFFFFFE0u) || ((a) >= 0x00010000u && (a) < 0x1000FFE0u))
+            for (int k = 0; k < 14 && FZ_SP_OK(sp); k++) {
+                uint32_t back = vm_read32((uint64_t)sp + 4);
+                if (back <= sp || back - sp > 0x100000u || !FZ_SP_OK(back)) break;
+                o += snprintf(st + o, sizeof st - (size_t)o, " %08X", vm_read32((uint64_t)back + 20));
+                if (o >= (int)sizeof st - 10) break;
+                sp = back;
+            }
+            if (o) fprintf(stderr, "[FREEZE]         stack:%s\n", st);
+#undef FZ_SP_OK
+        }
+#endif
     }
     fprintf(stderr, "[FREEZE] ===== end dump =====\n");
     if (g_ps3_fz_title_dump) g_ps3_fz_title_dump(why);
@@ -1946,6 +1970,42 @@ static void* fz_watch_thread(void* p)
                 }
             }
         }
+#if defined(__APPLE__)
+        /* FREEZE_DUMP_FILE=<path> (NFS port): a non-empty file there asks for the full dump (every guest PPU
+         * thread, title and SPURS state); the watchdog empties the file. iOS has no F8 key. Checked every
+         * 500 ms. "rd <hexEA> [words]" prints guest words instead ("[peek] 0xEA: w0 w1 ..."). Relative paths
+         * are under the working folder (on iOS: the app's Documents, put there with devicectl copy to). */
+        {   static int s_dfo = -1; static char s_dfp[512]; static uint64_t s_dfn = 0;
+            if (s_dfo < 0) { const char* e = getenv("FREEZE_DUMP_FILE"); s_dfo = (e && *e) ? 1 : 0;
+                             if (s_dfo) { strncpy(s_dfp, e, sizeof s_dfp - 1); s_dfp[sizeof s_dfp - 1] = 0;
+                                          fprintf(stderr, "[FREEZE] dump file: %s\n", s_dfp); } }
+            if (s_dfo && now >= s_dfn) {
+                s_dfn = now + 500;
+                FILE* f = fopen(s_dfp, "rb");
+                if (f) {
+                    char cmd[128]; char* got = fgets(cmd, sizeof cmd, f); fclose(f);
+                    if (got && cmd[0]) {
+                        FILE* w = fopen(s_dfp, "wb"); if (w) fclose(w);
+                        unsigned ea = 0; int n = 16;
+                        if (sscanf(cmd, "rd %x %d", &ea, &n) >= 1) {
+                            if (n < 1) n = 1;
+                            if (n > 256) n = 256;
+                            ea &= ~3u;
+                            for (int i = 0; i < n; i++) {
+                                const uint32_t a = ea + 4u * (uint32_t)i;
+                                if (a < 0x00010000u || a > 0xDFFFFFFCu) break;
+                                if (i % 8 == 0) fprintf(stderr, "%s[peek] 0x%08X:", i ? "\n" : "", a);
+                                fprintf(stderr, " %08X", vm_read32((uint64_t)a));
+                            }
+                            fprintf(stderr, "\n");
+                        } else {
+                            fz_dump("dump file"); fz_slow_report(); fz_obj_report(); fz_convoy_report();
+                        }
+                    }
+                }
+            }
+        }
+#endif
         fz_convoy_sample(now);   /* v103B */
         if (s_tr_on > 0) {   /* v107: read-burst trigger */
             static uint64_t trig_us = 0, last_trig_us = 0; static int nb = 0;
