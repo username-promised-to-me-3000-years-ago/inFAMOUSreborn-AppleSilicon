@@ -276,6 +276,15 @@ void rsx_draw_engine_shutdown(void);
  * write its state into the wrong register bank. */
 void rsx_draw_engine_method(u32 method, u32 arg);
 
+#if defined(__APPLE__)
+/* Apple: the engine's dispatcher, for rsx_dispatch_word (the FIFO walker's
+ * per-word feed without two calls per word). NULL = call
+ * rsx_draw_engine_method instead: engine not ready,
+ * PS3RECOMP_ENGINE_WORD_INLINE=0, or the other A/B phase with
+ * WORD_INLINE_PHASE=0|1. */
+rsx_dispatch* rsx_draw_engine_word_dsp(void);
+#endif
+
 /* The FIFO walker read a new put, or reached an NV406E semaphore acquire:
  * guest or SPU data behind it may be newer than before. Texture checksums a
  * worker computed before this point are not used after it (TEXCS, Apple). */

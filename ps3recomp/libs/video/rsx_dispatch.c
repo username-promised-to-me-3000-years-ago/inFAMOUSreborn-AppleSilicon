@@ -351,9 +351,18 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     rsx->seen[idx]++;
 #endif
     rsx->regs[idx] = arg;
+#if defined(__APPLE__)
+    /* Apple: only the ranges vtx_const_fold acts on. 0x1600..0x187C holds the
+     * hottest FIFO words (BEGIN_END, DRAW_INDEX_ARRAY, INDEX_ARRAY_*,
+     * VTXBUF_OFFSET, VTXFMT), for which the fold call did nothing. */
+    if ((method >= 0x1500 && method < 0x1600) || (method >= 0x1880 && method < 0x1A00) ||
+        (method >= 0x1E40 && method < 0x1E80) || (method >= 0x0A80 && method < 0x0B00))
+        vtx_const_fold(rsx, method, arg);
+#else
     if ((method >= 0x1500 && method < 0x1A00) || (method >= 0x1E40 && method < 0x1E80) ||
         (method >= 0x0A80 && method < 0x0B00))
         vtx_const_fold(rsx, method, arg);
+#endif
 
     /* Immediate mode: inside BEGIN/END, writing attribute 0 completes a vertex
      * -- DATA2F's y or DATA4F's w, the two encodings rsx_commands.c captures.
@@ -493,6 +502,90 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         break;
     }
 }
+
+#if defined(__APPLE__)
+/* ---- Apple inline word path (rsx_dispatch_word in rsx_dispatch.h) ------- */
+
+u64 rsx_dsp_special_bits[0x2000 / 4 / 64];
+
+/* Methods 0..0x1FFC for which rsx_dispatch_method does more than store regs[]
+ * (Apple build: seen[] is not counted). Must name every method-only test in
+ * rsx_dispatch_method above; PS3RECOMP_ENGINE_WORD_VERIFY=1 checks it. */
+static int dsp_word_special(u32 m)
+{
+    if ((m >= 0x1500 && m < 0x1600) || (m >= 0x1880 && m < 0x1A00) ||
+        (m >= 0x1E40 && m < 0x1E80) || (m >= 0x0A80 && m < 0x0B00))
+        return 1;                                            /* vtx_const_fold */
+    if (m == 0x1884u || m == M_VTX_ATTR_4F + 0xCu) return 1; /* immediate vertex */
+    if (m >= M_VP_UPLOAD_INST && m < M_VP_UPLOAD_INST + 32 * 4) return 1;
+    if (m >= M_VP_UPLOAD_CONST && m < M_VP_UPLOAD_CONST + 32 * 4) return 1;
+    switch (m) {
+    case M_CLEAR_BUFFERS: case M_VERTEX_BEGIN_END: case M_INLINE_ARRAY:
+    case M_VB_VERTEX_BATCH: case M_VB_INDEX_BATCH:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int s_wv_calls;
+static void wv_mask(void* u, const rsx_dispatch* r, u32 a) { (void)u; (void)r; (void)a; s_wv_calls++; }
+static void wv_end(void* u, const rsx_dispatch* r) { (void)u; (void)r; s_wv_calls++; }
+static void wv_range(void* u, const rsx_dispatch* r, u32 a, u32 b) { (void)u; (void)r; (void)a; (void)b; s_wv_calls++; }
+static void wv_inline(void* u, const rsx_dispatch* r, const u8* d, u32 n) { (void)u; (void)r; (void)d; (void)n; s_wv_calls++; }
+static void wv_imm(void* u, const rsx_dispatch* r, const float (*v)[RSX_DSP_NUM_VERTEX_ATTR][4], u32 n)
+{ (void)u; (void)r; (void)v; (void)n; s_wv_calls++; }
+
+/* PS3RECOMP_ENGINE_WORD_VERIFY=1 (test): run rsx_dispatch_method for every
+ * method the inline path stores directly, on a scratch dispatcher inside
+ * BEGIN/END with every sink set, and check that it changed regs[] at that
+ * index and nothing else. Every other test in rsx_dispatch_method depends on
+ * the method alone, so one such state covers all. */
+static void dsp_word_verify(void)
+{
+    rsx_dispatch* a = (rsx_dispatch*)calloc(1, sizeof *a);
+    rsx_dispatch* b = (rsx_dispatch*)malloc(sizeof *b);
+    if (!a || !b) { free(a); free(b); return; }
+    for (u32 i = 0; i < RSX_DSP_NUM_REGS; i++) a->regs[i] = i * 2654435761u;
+    a->regs[M_VP_UPLOAD_FROM_ID >> 2] = 3;
+    a->regs[M_VP_UPLOAD_CONST_ID >> 2] = 5;
+    a->sink.clear = wv_mask; a->sink.begin = wv_mask; a->sink.end = wv_end;
+    a->sink.draw_arrays = wv_range; a->sink.draw_index_array = wv_range;
+    a->sink.inline_array = wv_inline; a->sink.flip = wv_mask; a->sink.immediate = wv_imm;
+    a->in_begin_end = 1; a->current_primitive = 5;
+    u32 checked = 0, differ = 0;
+    for (u32 k = 0; k < 0x2000 / 4; k++) {
+        if ((rsx_dsp_special_bits[k >> 6] >> (k & 63u)) & 1u) continue;
+        memcpy(b, a, sizeof *a);
+        s_wv_calls = 0;
+        const u32 arg = 0x3F800000u ^ (k * 0x9E3779B9u);
+        rsx_dispatch_method(b, k << 2, arg);
+        int bad = s_wv_calls != 0 || b->regs[k] != arg;
+        b->regs[k] = a->regs[k];
+        b->seen[k] = a->seen[k];
+        if (!bad && memcmp(a, b, sizeof *a) != 0) bad = 1;
+        checked++;
+        if (bad) {
+            differ++;
+            if (differ <= 8) fprintf(stderr, "[rsx engine] WORD_VERIFY: method 0x%04X is not a plain register\n", k << 2);
+        }
+    }
+    fprintf(stderr, "[rsx engine] WORD_VERIFY: %u checked, %u differ\n", checked, differ);
+    free(a); free(b);
+}
+
+void rsx_dispatch_word_init(void)
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    memset(rsx_dsp_special_bits, 0, sizeof rsx_dsp_special_bits);
+    for (u32 k = 0; k < 0x2000 / 4; k++)
+        if (dsp_word_special(k << 2)) rsx_dsp_special_bits[k >> 6] |= 1ull << (k & 63u);
+    const char* e = getenv("PS3RECOMP_ENGINE_WORD_VERIFY");
+    if (e && *e == '1') dsp_word_verify();
+}
+#endif
 
 /* ---- getters ----------------------------------------------------------- */
 

@@ -2261,10 +2261,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   if (ea0 && (io0 >> 20) == (io1 >> 20)) {
                       extern uint8_t* vm_base;
                       const u8* const args = vm_base + ea0;
+                      /* plain register words stored inline (rsx_dispatch_word); NULL = engine call */
+                      rsx_dispatch* const dsp = rsx_draw_engine_word_dsp();
                       for (u32 i = 0; i < count; i++) {
                           const u32 m = (type == 0) ? method + 4u * i : method;
                           const u32 d = gcm_read_be32_direct(args + 4u * i);
-                          rsx_draw_engine_method(m, d);
+                          if (dsp) rsx_dispatch_word(dsp, m, d);
+                          else rsx_draw_engine_method(m, d);
                           if (lean && gcm_state_word(&s_state, m, d)) continue;
                           rsx_process_method(&s_state, m, d);
                           if (m == 0x50) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);

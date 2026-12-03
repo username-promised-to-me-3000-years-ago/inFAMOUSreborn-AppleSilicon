@@ -5191,6 +5191,27 @@ void rsx_draw_engine_method(u32 method, u32 arg)
     rsx_dispatch_method(&g.rsx, m, arg);
 }
 
+#if defined(__APPLE__)
+rsx_dispatch* rsx_draw_engine_word_dsp(void)
+{
+    extern volatile int g_ab_phase;
+    static int on = -1, phase = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENGINE_WORD_INLINE");
+        on = (e && *e == '0') ? 0 : 1;
+        e = getenv("WORD_INLINE_PHASE");
+        phase = (e && (*e == '0' || *e == '1')) ? *e - '0' : -1;
+        rsx_dispatch_word_init();
+        if (!on || phase >= 0)
+            fprintf(stderr, "[rsx engine] inline word path %s%s\n", on ? "on" : "off",
+                    phase < 0 ? "" : (phase ? ", odd A/B phases" : ", even A/B phases"));
+    }
+    if (!g.ready || !on) return NULL;
+    if (phase >= 0 && (g_ab_phase & 1) != phase) return NULL;
+    return &g.rsx;
+}
+#endif
+
 void rsx_draw_engine_const_block(u32 method, const u8* be_words, u32 count)
 {
     if (!g.ready) return;

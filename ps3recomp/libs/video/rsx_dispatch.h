@@ -173,6 +173,31 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
  * words in guest byte order: same result as rsx_dispatch_method per word. */
 void rsx_dispatch_const_block(rsx_dispatch* rsx, u32 method, const u8* be_words, u32 count);
 
+#if defined(__APPLE__)
+/* Apple inline word path: one bit per method 0..0x1FFC, set where
+ * rsx_dispatch_method does more than store regs[]. Built by
+ * rsx_dispatch_word_init (PS3RECOMP_ENGINE_WORD_VERIFY=1 checks the table). */
+extern u64 rsx_dsp_special_bits[0x2000 / 4 / 64];
+void rsx_dispatch_word_init(void);
+
+/* Same result as rsx_draw_engine_method(method, arg) once the engine is
+ * ready: the engine's method mask, then a plain register word is stored here
+ * and anything else goes to rsx_dispatch_method. */
+static inline void rsx_dispatch_word(rsx_dispatch* rsx, u32 method, u32 arg)
+{
+    if (method < 0xE000u) {
+        const u32 k = (method & 0x1FFCu) >> 2;
+        if (!((rsx_dsp_special_bits[k >> 6] >> (k & 63u)) & 1u)) {
+            rsx->regs[k] = arg;
+            return;
+        }
+        rsx_dispatch_method(rsx, method & 0x1FFCu, arg);
+    } else {
+        rsx_dispatch_method(rsx, method & 0xFFFCu, arg);
+    }
+}
+#endif
+
 /* ---- decoded state getters -------------------------------------------- */
 
 static inline u32 rsx_dsp_reg(const rsx_dispatch* rsx, u32 method)
