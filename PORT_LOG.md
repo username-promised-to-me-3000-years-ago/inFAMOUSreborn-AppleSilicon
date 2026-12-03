@@ -167,6 +167,46 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-03 — New Mac: signing fixed, two RSX thread trims
+
+- Work moved to this Mac (M1 Max, 10 cores, 32 GB). Repo:
+  `~/Work/NSC/Git/inFamous Apple Silicon`; `~/Test/inFAMOUSreborn`
+  links to it. Branch `apple-port`.
+- **Signing:** builds failed with "No Accounts". Xcode listed the Apple
+  ID, but its keychain token was gone ("missing Xcode-Token"). The user
+  signed in again in Xcode. New profile (12-03 21:57) has both memory
+  entitlements (extended VA, increased memory limit).
+- iPhone 16 Pro shows as "available (paired)" over Wi-Fi. Profiling
+  still needs USB.
+
+### Trim 1: no `seen[]` counts on Apple (8be9e4c)
+
+- `rsx_dispatch_method` and `rsx_dispatch_const_block` counted every
+  method write in `rsx->seen[]`. Only Windows diagnostics read it.
+- Apple skips the count. Windows unchanged.
+- Check: `PS3RECOMP_ENGINE_TC_VERIFY=1`, 19 M constant blocks, 0 differ.
+
+### Trim 2: plain register words inline (31bd2d7)
+
+- The FIFO walker sent every word through `rsx_dispatch_method` (fold
+  test, ~10 range tests, handler lookup).
+- Now a bitmap marks the "special" methods (fold ranges, uploads,
+  draw/clear, begin/end, inline arrays, batches). Any other method in
+  0x0000..0xDFFF is a plain register store: `regs[k] = arg`, done.
+- Apple also narrows the vertex-constant fold call to the methods it
+  really handles. Windows keeps the old range.
+- `PS3RECOMP_ENGINE_WORD_VERIFY=1`: at start, runs every plain method
+  through the full dispatcher on a scratch copy; checks that only
+  `regs[k]` changed and no sink was called. Mac: **1770 checked,
+  0 differ**. Same run: TC_VERIFY 17 M blocks, 0 differ.
+- Off: `PS3RECOMP_ENGINE_WORD_INLINE=0`. A/B: `WORD_INLINE_PHASE=0|1`.
+
+### Open
+
+- Mac smoke runs showed many `[STALL] ... MISSED` lines, but an iOS
+  build was using every core at the time. Rerun on an idle Mac.
+- Device speed of trims 1 and 2 not measured yet (iPad A/B next).
+
 ## 2026-11-15 — Release v0.1.1
 
 - User asked: push, new release, remove the old one.
