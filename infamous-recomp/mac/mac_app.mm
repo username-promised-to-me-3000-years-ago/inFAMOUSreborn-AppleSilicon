@@ -416,6 +416,20 @@ static void* port_mac_game_thread(void* p)
 
 extern "C" int port_mac_run_game(int (*fn)(void*), void* arg)
 {
+    /* NFS port #4: while the game runs, ask macOS not to treat it as idle.
+     * Without LatencyCritical a covered window or a sleeping display lets App
+     * Nap move the threads to the efficiency cores (NFS ProStreet fell to
+     * 16 fps). Held for the life of the process. MAC_LATENCY=0 turns it off. */
+    {
+        const char* lc = getenv("MAC_LATENCY");
+        if (!(lc && *lc == '0')) {
+            static id s_playing;
+            s_playing = [NSProcessInfo.processInfo
+                beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                                  reason:@"Playing"];
+            (void)s_playing;   /* held, never read */
+        }
+    }
     const char* hl = getenv("PS3RECOMP_METAL_HEADLESS");
     if (hl && *hl && *hl != '0') return fn(arg);
     static PortMacGame g;
