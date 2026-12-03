@@ -1673,9 +1673,59 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  * ===========================================================================*/
 static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel);
 /* v96a [LANEPROF]: time channel reads of policy-module runs. */
+#if defined(__APPLE__)
+/* Test probe (Apple): SPU_DEC_WAIT_STATS=<secs>. Counts decrementer waits the way the NFS
+ * idle detector (NFS_SPU_IDLE) would see them: three or more SPU_RdDec reads in a row from
+ * one rdch site, each within 2 us of the last, with no other channel read between. Logs every
+ * <secs> s: Dec reads, waits, the host core time spent inside them, and the busiest sites
+ * (host return addresses; name them with atos). Off by default; costs nothing when off. */
+#include <time.h>
+static int s_dws = -1;
+static uint64_t s_dws_reads, s_dws_waits, s_dws_ns, s_dws_next;
+static void* s_dws_ra[32]; static uint64_t s_dws_site_ns[32], s_dws_site_n[32];
+static SPU_THREAD_LOCAL void* t_dws_ra; static SPU_THREAD_LOCAL uint64_t t_dws_t; static SPU_THREAD_LOCAL uint32_t t_dws_run;
+static void spu_dec_wait_stat(uint32_t channel, void* ra)
+{
+    if (channel != SPU_RdDec) { t_dws_run = 0; return; }
+    const uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    __atomic_fetch_add(&s_dws_reads, 1, __ATOMIC_RELAXED);
+    if (ra != t_dws_ra || t - t_dws_t > 2000) { t_dws_ra = ra; t_dws_run = 1; }
+    else if (++t_dws_run >= 3) {
+        const uint64_t d = t - t_dws_t;
+        if (t_dws_run == 3) __atomic_fetch_add(&s_dws_waits, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_dws_ns, d, __ATOMIC_RELAXED);
+        for (int i = 0; i < 32; i++) {
+            void* cur = __atomic_load_n(&s_dws_ra[i], __ATOMIC_ACQUIRE);
+            if (!cur) { void* z = NULL; cur = __atomic_compare_exchange_n(&s_dws_ra[i], &z, ra, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? ra : z; }
+            if (cur == ra) { __atomic_fetch_add(&s_dws_site_ns[i], d, __ATOMIC_RELAXED);
+                             if (t_dws_run == 3) __atomic_fetch_add(&s_dws_site_n[i], 1, __ATOMIC_RELAXED); break; }
+        }
+    }
+    t_dws_t = t;
+    uint64_t due = __atomic_load_n(&s_dws_next, __ATOMIC_RELAXED);
+    if (!due) { __atomic_compare_exchange_n(&s_dws_next, &due, t + (uint64_t)s_dws * 1000000000ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); return; }
+    if (t < due || !__atomic_compare_exchange_n(&s_dws_next, &due, t + (uint64_t)s_dws * 1000000000ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    const uint64_t rd = __atomic_exchange_n(&s_dws_reads, 0, __ATOMIC_ACQ_REL), w = __atomic_exchange_n(&s_dws_waits, 0, __ATOMIC_ACQ_REL),
+                   ns = __atomic_exchange_n(&s_dws_ns, 0, __ATOMIC_ACQ_REL);
+    fprintf(stderr, "[decwait] per %d s: %llu Dec reads, %llu waits, %.1f%% of one core inside them\n", s_dws,
+            (unsigned long long)rd, (unsigned long long)w, 100.0 * (double)ns / ((double)s_dws * 1e9));
+    for (int i = 0; i < 32; i++) {
+        void* r = __atomic_load_n(&s_dws_ra[i], __ATOMIC_ACQUIRE); if (!r) break;
+        const uint64_t sn = __atomic_exchange_n(&s_dws_site_ns[i], 0, __ATOMIC_ACQ_REL), sc = __atomic_exchange_n(&s_dws_site_n[i], 0, __ATOMIC_ACQ_REL);
+        if (sn > (uint64_t)s_dws * 1000000ull)   /* above 0.1% of a core */
+            fprintf(stderr, "[decwait]   site %p: %llu waits, %.1f%% of one core\n", r, (unsigned long long)sc, 100.0 * (double)sn / ((double)s_dws * 1e9));
+    }
+}
+#endif
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
     uint64_t t0 = spu_lp_begin();
+#if defined(__APPLE__)
+    if (__builtin_expect(s_dws != 0, 0)) {
+        if (s_dws < 0) { const char* e = getenv("SPU_DEC_WAIT_STATS"); s_dws = e && atoi(e) > 0 ? atoi(e) : 0; }
+        if (s_dws) spu_dec_wait_stat(channel, __builtin_return_address(0));
+    }
+#endif
     u128 r = spu_rdch_impl(ctx, channel);
     spu_lp_end(t0, LP_RDCH);
     return r;
