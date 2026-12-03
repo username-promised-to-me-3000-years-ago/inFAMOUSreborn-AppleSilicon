@@ -690,6 +690,31 @@ static SPU_THREAD_LOCAL uint32_t t_dep_cur_job;
 SPU_THREAD_LOCAL int g_spu_bo_reset;
 extern volatile int g_abx;   /* v132 factorial A/B bits (ppu_loader.cpp) */
 static volatile long long g_dep_jobseq;
+/* ARM (NFS port #6, NFS_LLAR_ACQ): an acquire fence right after GETLLAR has
+ * read the lock line, on the re-poll fast path and on the full path. ARM may
+ * serve a later load (the job descriptor the line points at, read by the next
+ * GET) before the line itself; x86 (TSO) never does, so the Windows build is
+ * unchanged. Without it an SPU can see a new queue line with an old job.
+ * SPU_LLAR_ACQ=0 turns it off (test only). */
+#if defined(__aarch64__)
+/* SPU_LLAR_ACQ_PHASE=0|1: fence only in PS3_AB phases of that parity (A/B). */
+static int s_llar_acq = -1, s_llar_acq_phase = -1;
+static inline void spu_llar_acquire(void)
+{
+    if (__builtin_expect(s_llar_acq < 0, 0)) {
+        const char* e = getenv("SPU_LLAR_ACQ");
+        const char* p = getenv("SPU_LLAR_ACQ_PHASE");
+        s_llar_acq_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+        s_llar_acq = !(e && *e == '0');
+        if (!s_llar_acq) fprintf(stderr, "[spu] GETLLAR acquire fence off (SPU_LLAR_ACQ=0)\n");
+        else if (s_llar_acq_phase >= 0) fprintf(stderr, "[spu] GETLLAR acquire fence in phase %d only\n", s_llar_acq_phase);
+    }
+    if (s_llar_acq && (s_llar_acq_phase < 0 || (g_ab_phase & 1) == s_llar_acq_phase))
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+#else
+static inline void spu_llar_acquire(void) {}
+#endif
 static inline uint32_t dep_tid(void) {
 #ifdef _WIN32
     return (uint32_t)GetCurrentThreadId();
@@ -1026,6 +1051,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
               fprintf(stderr, "[spu] v215 GETLLAR re-poll fast path: %s (SPU_LLAR_FAST=0 / ABX 0x400000 = off)\n", s_lf ? "ON" : "off"); }
           if (s_lf && !(g_abx & 0x400000) && ctx->resv_valid && ctx->resv_ea == ea &&
               memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+              spu_llar_acquire();
               yz_lockstep_tick(ctx);
               memcpy(ls, ctx->resv_line, MFC_ATOMIC_LINE);
               if (g_spu_lp.on) { g_spu_lp.llar++; g_spu_lp.llar_rep++; }
@@ -1063,6 +1089,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * and a store that lands after the read now leaves BOTH stale -- which
          * is what makes the lost-reservation event fire. */
         memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */
+        spu_llar_acquire();
         /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
          * single atomic 128-byte read, so the reserved data and the reservation
          * come from the same instant. Reading guest memory twice lets a PPU store
