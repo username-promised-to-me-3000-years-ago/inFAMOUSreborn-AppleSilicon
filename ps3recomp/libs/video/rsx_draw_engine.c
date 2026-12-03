@@ -4326,7 +4326,35 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
     g.shkey = 0;
     g.texk = 0;
     s_bind_serial++;
-    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+    /* Apple (NFS port #3): visit only the units the fragment program samples.
+     * A texture left enabled between materials still cost a register decode,
+     * an upload check and, for a render target, a feedback copy or depth
+     * snapshot, though no sample ever reads it. The mask is the analysis the
+     * pipeline key already uses (eng_pipeline_get masks shkey and texk the
+     * same way); control flow or a truncated program gives all units. The
+     * depth-bounds unit stays in while depth bounds are on, so it is still
+     * left free only when the guest left it free. TEX_FILTER=0 visits all 16
+     * again; TEX_FILTER_PHASE=0|1 (A/B test): filter only in PS3_AB phases
+     * of that parity. Needs the armed program lookup (GP_REUSE, default on). */
+    u32 sampled = 0xFFFFu;
+#if defined(__APPLE__)
+    static int s_tf = -1, s_tf_phase = -1;
+    if (__builtin_expect(s_tf < 0, 0)) {
+        const char* p = getenv("TEX_FILTER_PHASE");
+        s_tf = eng_env_flag("TEX_FILTER", 1);
+        s_tf_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+        if (!s_tf || s_tf_phase >= 0)
+            fprintf(stderr, "[rsx engine] sampled-texture filter %s%s\n", s_tf ? "on" : "off",
+                    s_tf_phase >= 0 ? (s_tf_phase ? ", odd A/B phases" : ", even A/B phases") : "");
+    }
+    if (s_tf && s_gpr_armed && s_gpr.ret &&
+        (s_tf_phase < 0 || (g_ab_phase & 1) == s_tf_phase)) {
+        sampled = eng_fp_tex_mask(s_gpr.fm, s_gpr.fp, s_gpr.fp_size);
+        if (rsx_dsp_reg(&g.rsx, 0x0380u) & 1u) sampled |= 1u << ENG_DBT_UNIT;
+    }
+#endif
+    for (u32 remaining = sampled; remaining; remaining &= remaining - 1u) {
+        const u32 u = (u32)__builtin_ctz(remaining);
         /* The enable bit alone first: SET_TEXTURE_CONTROL0 bit 31, the bit
          * rsx_dsp_get_texture reports as t.enabled. Most of the 16 units are
          * off, and decoding all of a unit's registers was ~3% of the RSX
