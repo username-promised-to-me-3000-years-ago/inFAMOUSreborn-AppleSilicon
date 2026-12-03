@@ -2453,13 +2453,35 @@ static void eng_gs_pass(MTLRenderPassDescriptor* rp, u32 ncolor)
     atomic_fetch_add(&s_gs_load_px, ld);
     atomic_fetch_add(&s_gs_store_px, st);
 }
+/* NFS port #11: a failed command buffer (GPU hang, page fault, work dropped
+ * after an earlier fault) is reported by Metal only to the system log, so a
+ * freeze on the phone left nothing in ours. Log the first 16, then every
+ * 64th. METAL_GPU_ERRORS=0 turns the check off. */
+static int s_gpu_err_on = -1;
+static _Atomic u32 s_gpu_err_n;
+static void eng_gpu_error(id<MTLCommandBuffer> c)
+{
+    const u32 n = atomic_fetch_add(&s_gpu_err_n, 1u) + 1u;
+    if (n > 16 && (n % 64u) != 0) return;
+    NSError* e = c.error;
+    const double ms = (c.GPUEndTime - c.GPUStartTime) * 1000.0;
+    fprintf(stderr, "[rsx metal] GPU error #%u: %s %ld: %s (GPU %.1f ms)\n", n,
+            e ? e.domain.UTF8String : "?", e ? (long)e.code : 0L,
+            e ? e.localizedDescription.UTF8String : "no error object", ms > 0 ? ms : 0.0);
+}
 static void eng_gpu_commit(id<MTLCommandBuffer> cb)
 {
     if (s_gpu_stats < 0) {
         const char* e = getenv("PS3RECOMP_METAL_GPU_STATS");
         s_gpu_stats = (e && *e == '1');
         atomic_store(&s_gpu_next_ns, eng_now_ns() + 10000000000ull);
+        e = getenv("METAL_GPU_ERRORS");
+        s_gpu_err_on = !(e && *e == '0');
     }
+    if (s_gpu_err_on)
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+            if (c.status == MTLCommandBufferStatusError) eng_gpu_error(c);
+        }];
     if (s_gpu_stats) {
         [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
             const double s0 = c.GPUStartTime, e0 = c.GPUEndTime, d = e0 - s0;
