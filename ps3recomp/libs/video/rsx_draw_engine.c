@@ -698,8 +698,23 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
         return slot < ENG_MAX_SURFACES ? slot : ENG_INVALID;
     }
     if (slot == ENG_MAX_SURFACES) {
-        if (g.n_surfaces >= ENG_MAX_SURFACES) return ENG_INVALID;
+        if (g.n_surfaces >= ENG_MAX_SURFACES) {
+#if defined(__APPLE__)
+            /* NFS port #10 check: does inFAMOUS ever fill the table? A full
+             * table drops this target's draws, so say so once. */
+            static int s_full_said;
+            if (!s_full_said) { s_full_said = 1;
+                fprintf(stderr, "[rsx engine] colour target table full (%u): %08X %ux%u dropped\n",
+                        (unsigned)ENG_MAX_SURFACES, offset, want_w, want_h); }
+#endif
+            return ENG_INVALID;
+        }
         slot = g.n_surfaces;
+#if defined(__APPLE__)
+        if (slot + 1u == 32u || slot + 1u == 48u || slot + 1u == 56u)
+            fprintf(stderr, "[rsx engine] colour targets in use: %u of %u\n",
+                    slot + 1u, (unsigned)ENG_MAX_SURFACES);
+#endif
     }
 
     u32 seed_row = 0;
@@ -817,8 +832,21 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
         }
     }
     if (slot == ENG_MAX_ZDEPTHS) {
-        if (g.n_zdepths >= ENG_MAX_ZDEPTHS) return ENG_INVALID;
+        if (g.n_zdepths >= ENG_MAX_ZDEPTHS) {
+#if defined(__APPLE__)
+            static int s_full_said;
+            if (!s_full_said) { s_full_said = 1;
+                fprintf(stderr, "[rsx engine] depth target table full (%u): %08X %ux%u dropped\n",
+                        (unsigned)ENG_MAX_ZDEPTHS, offset, want_w, want_h); }
+#endif
+            return ENG_INVALID;
+        }
         slot = g.n_zdepths;
+#if defined(__APPLE__)
+        if (slot + 1u == 32u || slot + 1u == 48u || slot + 1u == 56u)
+            fprintf(stderr, "[rsx engine] depth targets in use: %u of %u\n",
+                    slot + 1u, (unsigned)ENG_MAX_ZDEPTHS);
+#endif
     }
 
     const u32 handle = g.be->depth_target_create(g.be->user, want_w, want_h);
