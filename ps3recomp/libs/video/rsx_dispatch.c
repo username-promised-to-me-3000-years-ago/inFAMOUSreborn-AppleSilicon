@@ -312,7 +312,9 @@ void rsx_dispatch_const_block(rsx_dispatch* rsx, u32 method, const u8* be_words,
         const u32 m = method + 4u * i;
         const u32 arg = ((u32)be_words[4u * i] << 24) | ((u32)be_words[4u * i + 1] << 16) |
                         ((u32)be_words[4u * i + 2] << 8) | (u32)be_words[4u * i + 3];
+#if !defined(__APPLE__)
         rsx->seen[m >> 2]++;
+#endif
         rsx->regs[m >> 2] = arg;
         if (m >= M_VP_UPLOAD_CONST) {
             const u32 word = (m - M_VP_UPLOAD_CONST) >> 2;
@@ -341,7 +343,13 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
                     method, arg);
         return;
     }
+    /* seen[] (per-register write counts) is read only by the Windows live
+     * draw path. Apple skips the count: one less load and store on a second
+     * cache line for every FIFO word. TC_VERIFY still matches, as both the
+     * block and the per-word path skip it. */
+#if !defined(__APPLE__)
     rsx->seen[idx]++;
+#endif
     rsx->regs[idx] = arg;
     if ((method >= 0x1500 && method < 0x1A00) || (method >= 0x1E40 && method < 0x1E80) ||
         (method >= 0x0A80 && method < 0x0B00))
