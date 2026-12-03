@@ -201,11 +201,29 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
   0 differ**. Same run: TC_VERIFY 17 M blocks, 0 differ.
 - Off: `PS3RECOMP_ENGINE_WORD_INLINE=0`. A/B: `WORD_INLINE_PHASE=0|1`.
 
-### Open
+### iPad speed (trim 2)
 
-- Mac smoke runs showed many `[STALL] ... MISSED` lines, but an iOS
-  build was using every core at the time. Rerun on an idle Mac.
-- Device speed of trims 1 and 2 not measured yet (iPad A/B next).
+- In-run A/B (`ios_phase.sh`, `WORD_INLINE_PHASE`, 300 s, 20 phases):
+  off 53.24, on 53.63 flips/s. Paired **+0.53 ± 0.14** (n=18). The
+  control bit: -0.05 ± 0.14. Row 27 in `perf/ipad_speed.csv`.
+- Mac smoke on an idle Mac: `[STALL] MISSED` still ~45/min. iPad:
+  ~2/min. Mac-only, not from the trims.
+
+### Profile after trim 2 (iPad, 30 s, `ios_prof.sh`)
+
+- `rsx fifo` is still the busiest thread (642 samples).
+- Metal encode and flush ~21%. FIFO walker self ~12%. `sink_end` self
+  ~13%, spread over its whole body (no hot spot).
+- `tsym.py`: new `TSYM_CALLEE=<func>` (direct callees) and
+  `TSYM_ADDR=<func>` (leaf address histogram).
+
+### PGO is missing from device builds
+
+- `build-ios-ss` (the build on the iPad) is built without PGO. The
+  old Mac's `build-ios-pgo` had it (+5 to +12% before).
+- The v5 profile is stale (`spu_coherency.c` changed since).
+- Next: v6 profile on this Mac (`build-mac-pgo-gen`), then an iPad
+  ABBA A/B with and without it.
 
 ## 2026-11-15 — Release v0.1.1
 
