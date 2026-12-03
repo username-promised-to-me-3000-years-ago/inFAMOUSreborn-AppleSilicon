@@ -65,6 +65,14 @@ void     cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/system/cell
  * table is registered and vm_base is live, before the game runs. */
 void     ps3_load_prx_modules(void) __attribute__((weak));
 void     ps3_load_prx_modules(void) {}
+#if defined(__APPLE__)
+/* ppu_loader.cpp / ppu_hle.cpp call the Apple save-state probe. The smoke
+ * title does not link ppu_ss_probe.cpp (it needs the game's vm_base), so it
+ * gets these inert weak copies: the probe stays off. */
+int      g_ss_on __attribute__((weak)) = 0;
+void     ppu_ss_point(ppu_context* ctx, int where, uint32_t num) __attribute__((weak));
+void     ppu_ss_point(ppu_context* ctx, int where, uint32_t num) { (void)ctx; (void)where; (void)num; }
+#endif
 }
 
 #include <string.h>
