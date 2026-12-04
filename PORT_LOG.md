@@ -233,7 +233,8 @@ Patches: `~/Work/handoff-infamous/nfs-reference/source/tools/patches`.
 | Mobile 4 ms pump | Already here: `IOS_PUMP_MS=4`. |
 | RecompSaves | Not ported: inFAMOUS saves through cellSaveData already. |
 | gcm-stall-backtrace | Done: flip stall watch, see row 11. |
-| Resume at start (from HANDOFF) | iOS/tvOS save-state build: at start, when Documents/auto.ss is usable (same build), the app asks "Resume where you left off?" (Resume / New start; gamepad ✕ / ○). `SS_RESUME=1` resumes, `SS_RESUME=0` never asks (default in the run tools), `SS_RESUME_AUTO=<secs>:<0\|1>` answers by itself (test). No background save before the game has started. Device test pending. |
+| Resume at start (from HANDOFF) | iOS/tvOS save-state build: at start, when Documents/auto.ss is usable (same build), the app asks "Resume where you left off?" (Resume / New start; gamepad ✕ / ○). `SS_RESUME=1` resumes, `SS_RESUME=0` never asks (default in the run tools), `SS_RESUME_AUTO=<secs>:<0\|1>` answers by itself (test). No background save before the game has started. iOS 27.2 Simulator: bg save at 90 s, next start asked, answered Resume, `[ss] load done` 2197 ms, title screen back (runs `simresA`/`simresB` 12-04). Device test pending. |
+| Mac save menu | `build-mac-ss`: Game menu Save State (Cmd-S) / Load State (Cmd-L) / Load Quit Save; quit saves auto.ss; Resume prompt at start. Tested 12-04: save.ss frozen 1076 ms, file 261 MB; quit -> auto.ss, exit 0 (`macss1`); menu load at 30 s -> execv -> `[ss] load done` 2918 ms, gameplay frames after (`macss2`); `SS_RESUME=1` loads auto.ss in 1428 ms (`macss3`). Also fixed: iOS start hang in the 27.2 Simulator (notification XPC on the main thread). |
 
 
 ---
