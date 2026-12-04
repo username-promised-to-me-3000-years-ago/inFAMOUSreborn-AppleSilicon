@@ -181,12 +181,23 @@ static long long lwm_now_us(void){
     return 0;
 #endif
 }
+/* A slot is published by its addr, after sem/state are set. x86 (TSO) keeps that
+ * order with plain accesses. Apple arm64 is weakly ordered: a reader could see the
+ * addr before the sem (first use of a slot only), so publish with release and read
+ * with acquire there. Other targets: plain, as before. */
+#if defined(__APPLE__) && defined(__aarch64__)
+#define LWM_ADDR_LOAD(f)       __atomic_load_n(&(f), __ATOMIC_ACQUIRE)
+#define LWM_ADDR_PUBLISH(f, v) __atomic_store_n(&(f), (v), __ATOMIC_RELEASE)
+#else
+#define LWM_ADDR_LOAD(f)       (f)
+#define LWM_ADDR_PUBLISH(f, v) ((f) = (v))
+#endif
 /* Find an EXISTING slot (no create) for hold-tracking. */
 static struct LwmSlot* lwm_find(uint32_t addr){
     if(!addr) return nullptr;
     uint32_t h=(addr*2654435761u)&(LWM_HASH-1);
     for(uint32_t i=0;i<LWM_HASH;i++){ uint32_t idx=(h+i)&(LWM_HASH-1);
-        long cur=g_lwm[idx].addr;
+        long cur=LWM_ADDR_LOAD(g_lwm[idx].addr);
         if((uint32_t)cur==addr) return &g_lwm[idx];
         if(cur==0) return nullptr; }
     return nullptr;
@@ -203,7 +214,7 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
     uint32_t h = (addr * 2654435761u) & (LWM_HASH - 1);
     for (uint32_t i = 0; i < LWM_HASH; i++) {
         uint32_t idx = (h + i) & (LWM_HASH - 1);
-        long cur = g_lwm[idx].addr;
+        long cur = LWM_ADDR_LOAD(g_lwm[idx].addr);
         if ((uint32_t)cur == addr) return &g_lwm[idx];
         if (cur == 0) {
             while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
@@ -211,7 +222,7 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
             if (g_lwm[idx].addr == 0) {
                 g_lwm[idx].sem = CreateSemaphoreA(NULL, 1, 1, NULL); /* free */
                 g_lwm[idx].state = 0;                                /* free (v96b fast lock) */
-                g_lwm[idx].addr = (long)addr;   /* publish AFTER init (x86 TSO: readers see init) */
+                LWM_ADDR_PUBLISH(g_lwm[idx].addr, (long)addr);   /* publish AFTER init (x86 TSO: readers see init) */
                 r = &g_lwm[idx];
             } else if ((uint32_t)g_lwm[idx].addr == addr) {
                 r = &g_lwm[idx];
