@@ -167,6 +167,43 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-04 (evening) — SPU thread-locals round 2 (TLV2)
+
+- **Cause:** on Darwin every `__thread` access is a `_tlv_get_addr` call, and clang
+  hoists them out of conditions. The SPU run loop, SPURS policy and channel code still
+  read ~20 plain thread-locals per job hop.
+- **Fix (77aca70):** they are fields of one `spu_tlv2` struct inside the SPU hot block
+  (`spu_context.h`, `SPU_T2` / `SPU_T2_DECL`), reached with one inline TSD read
+  (`tpidrro_el0`). Apple arm64 only. `TLV2=0` = old thread-locals (start only).
+  Logs `[spu] TLV round 2: ...` once.
+- **Mac profile** (same static scene, `runs/20261204-151338-mac-tlv2`), `_tlv_get_addr` share:
+  spurs kernel 0/1 **2.5 % → 0.2 %**, kernel 0/11 1.5 % → 0.9 %, lanes 1.2 % → 0.6 %.
+- Save/load on the Mac (build-mac-ss): works. Toolkit tests pass.
+- Left: the game main thread is 11.7 % `_tlv_get_addr` (taskwait spin 4.7 %, indirect
+  call 2.7 %, lifted `g_trampoline_fn` ~3.7 %, vm writes 0.7 %). The main thread waits
+  on SPU jobs, so this is not the iPad limit. Lifted SPU `s_ibf_c` caches: ~0.4 % in all
+  (generated code, would need a lifter flag).
+- iPad ABBA pending (iPad unavailable): `ios_ab.sh "t2on1:" "t2off1:TLV2=0" "t2off2:TLV2=0" "t2on2:"`.
+
+## 2026-12-04 (evening) — Apple host clock (CLOCK_MONOTONIC_RAW)
+
+- **Cause:** on Apple, `clock_gettime(CLOCK_MONOTONIC)` is `gettimeofday()` minus
+  the boot time: 21–24 ns a read, 1 us steps. It was 9.3 % of "spurs kernel 0/1"
+  on the Mac (QPC shim + SPU decrementer, `runs/20261204-134200-mac-rsx-gpf`).
+- **Fix (5bde1c3):** every runtime monotonic read on Apple goes through
+  `ps3_host_mono_ns()` (`runtime/platform/host_clock.h`):
+  `clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)`, ~10 ns. QPC/GetTickCount shims,
+  Win32 waits and timers, guest timebase, SPU decrementer, cellGcm times,
+  save-state clock. `MONO_RAW=0` = old clock (start only: the two clocks are
+  seconds apart). Windows unchanged.
+- **Mac profile** (same static scene, spurs kernel 0): clock share **7.5 % → 5.1 %**.
+  Most of what is left is the counter read itself.
+- Mac A/B (`ab_mac.sh`): 58.7 / 64.9 / 46.9 / 59.8 (raw / mono / mono / raw), too noisy
+  (user active on the Mac). No result.
+- iPad ABBA: battery ran low in the middle (`runs/20261204-14*-ipad-*`), not valid.
+  iPad then "unavailable". To redo: `ios_ab.sh "raw1:" "mono1:MONO_RAW=0" "mono2:MONO_RAW=0" "raw2:"`.
+- Save/load on the Mac (build-mac-ss, `MENU_SCRIPT="40:save,60:load0"`): works.
+
 ## 2026-12-04 (afternoon) — RSX trims round 19: GEOCS_RDEDUP, PLAN_LIGHT; RSX no longer the iPad limit
 
 Notes: `$WORK_DIR/notes/rsx-trim.md` (trim 5).
