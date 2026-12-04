@@ -167,6 +167,77 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-04 — iPad tests, freeze cause, shader prewarm, RSX encode trims
+
+**iPad tests** (coordinator's list):
+
+- #13 fast SPU thread-locals: in-run A/B +1.09 ± 0.13 fps (n=18). Kept.
+- PGO v6 (`build-ios-pgo`, `PORT_PGO=USE`), ABBA, 330 s, 150–250 s:
+  plain 54.4 / 52.1 / 54.2, PGO 55.5 / 53.0 / 54.4 / 52.8. Pairs +1.1, +0.9, +0.2.
+  **Not kept:** +0.7%, within noise; a stale profile on every change.
+- One later pair (ss5 44.8, pgo5 42.5) ran ~17% slow on both sides, all through
+  the run. Not low power, thermal 0. Cause unknown. Run order matters: compare
+  only adjacent runs.
+- `ios_device.sh check` never saw any app (it looked for `/Containers/` but the
+  path is `/containers/`). Fixed: it now lists them (may be suspended).
+- Frame rate cap: see NFS row 7. Apple TV memory: see "Apple TV memory" below.
+- Slow spells also on 12-03 (22:42–23:27: 41–45 fps) and gone by the next run.
+  Same iPadOS (27.3 beta 24C5049f). `xctrace` on this iPadOS waits for "boot" and
+  times out, so no system profile yet.
+- tvOS device build (`appletvos`, unsigned) links again after a reconfigure
+  (perf_stats.mm was missing from the old project).
+
+**Apple TV memory** (iPad, tvOS limit ~2 GB, peak = 8181 − lowest available):
+
+| Run | Peak | fps |
+|---|---|---|
+| default sizes, 100% | 1904 MB | 55.7 |
+| 75% | 1852 MB | 57.4 |
+| 50% | 1824 MB | 59.2 |
+| lean memo 96 MB + stage 32 MB | 1567 MB | 57.6 |
+| lean memo 64 MB | 1491 MB | 56.1 |
+
+tvOS defaults: geometry memo 96 MB, stage ring 32 MB (955c9a9).
+
+**Freeze cause** (iPhone report: 14 s / 4.7 s freezes). Notes: `$WORK_DIR/notes/freeze.md`.
+
+- No lost wake found in lv2 / SPURS waits. Timed waits now re-check after
+  ETIMEDOUT (`LV2_WAKE_FIX`, 0835e03); inFAMOUS never takes that path.
+- lwmutex slot publish fixed for ARM (767e00b).
+- Every long Mac stall: the frame clock thread inside a **synchronous Metal
+  compile** (`newLibraryWithSource`) after a Metal compiler cache miss (new build).
+  One cold soak spent 133 s there, 6 s for one program.
+
+**Shader prewarm** (8287f66, on): at start 2 utility-QoS threads compile the
+cached MSL of this build and the newest previous build (`mc_on` keeps that folder).
+The frame clock takes a ready library only for the same source and kind.
+`MSL_PREWARM=0` off, `MSL_PREWARM_THREADS`, `MSL_SALT=<s>` (test: cold Metal cache).
+Mac cold A/B (load 835, 300 s): frame-thread MSL compile 223 ms per program off,
+73 ms on (143 of 199 ready in time); stall reports 4 → 2.
+
+**RSX encode trims** (4ae4aed; on by default since this entry): `FCB_DEDUP`, `ENC_TEX_SAME`,
+`ENC_VB_BASE`. Notes: `$WORK_DIR/notes/rsx-trim.md`. Mac: verify 16.7M checked,
+0 differ; Metal validation clean; RSX encode 17.5% → 14.8% of the thread.
+iPad in-run A/B (`rsxtrim`, all three `_PHASE=1`, 480 s): paired **+0.37 ± 0.11 fps**
+(n=18, +0.8%). The iPad was in a slow spell (44 fps, see above), so paired only.
+Now on by default; `=0` = old path.
+- iPad prewarm (warm Metal cache, as after the user plays once): 200 programs in 98 ms,
+  frame-thread MSL compile 139 programs / 3 ms.
+- iPad prewarm, cold Metal cache (`MSL_SALT`, first start after an update, 240 s):
+  on: 200 compiled in 9.3 s in the background, 198 used; frame-thread MSL compile
+  199 programs / **34 ms**, 0 stall reports (`runs/20261204-115529-ipad-pwcoldB`).
+  Off: **11.7 s** on the frame thread (max 260 ms one program), 1 stall report of 3 s
+  (`runs/20261204-115954-ipad-pwcoldA`). The "on" run also paid the first-run
+  translate (2.2 s; the new build's MSL folder was empty), so it was the harder case.
+
+**Muted runs:** `run_game.sh` and `ios_sim_run.sh` set `SDL_AUDIO_DRIVER=dummy`
+(user works on this Mac). `SDL_AUDIO_DRIVER=coreaudio` to hear one.
+
+**SPU thread QoS** (879bba7): `SPU_THREAD_QOS=ut|df|in|ui`, test only, unset = as before.
+
+---
+
+
 ## 2026-12-04 — Apple TV: Simulator boots to the title screen
 
 Source: handoff `TVOS-PLAN.md`. Commit 0906dc2.
@@ -201,7 +272,7 @@ Each one tested before it is kept.
 | 4 | Frame thread QoS + Mac LatencyCritical | iOS already had it. Mac: `NSActivityLatencyCritical` held for the run (`MAC_LATENCY=0` off). |
 | 5 | SPURS task claim race | Skipped: the game never starts a taskset (0 `[taskset] start task` lines). |
 | 6 | Acquire fence after GETLLAR (arm64) | `SPU_LLAR_ACQ=0` off, `SPU_LLAR_ACQ_PHASE=0\|1` A/B. iPad -0.02 +- 0.09 fps (free). Kept for correctness (ARM is weakly ordered). Committed. |
-| 7 | Even frame pacing + Frame rate setting | Apple. With a cap, every present asks for the same spacing (`presentDrawable:atTime:`), placed mid-way between two refreshes. Setting "Frame rate" (Unlocked / 40 / 30 fps) in the iOS menu, the Settings page and the Mac Graphics menu; live. `PRESENT_PACE=0` off, `PRESENT_LEAD_MS` (20), `PRESENT_PACE_LOG=1` (frames held 1/2/3/4/5+ refreshes). iPhone Info.plist: `CADisableMinimumFrameDurationOnPhone` (120 Hz allowed, so 40 fps is even). Mac (50 Hz screen): 25 fps = every frame 2 refreshes; 30 fps = 2,2,1 mix at exactly 30/s. |
+| 7 | Even frame pacing + Frame rate setting | Apple. With a cap, every present asks for the same spacing (`presentDrawable:atTime:`), placed mid-way between two refreshes. Setting "Frame rate" (Unlocked / 40 / 30 fps) in the iOS menu, the Settings page and the Mac Graphics menu; live. `PRESENT_PACE=0` off, `PRESENT_LEAD_MS` (20), `PRESENT_PACE_LOG=1` (frames held 1/2/3/4/5+ refreshes). iPhone Info.plist: `CADisableMinimumFrameDurationOnPhone` (120 Hz allowed, so 40 fps is even). Mac (50 Hz screen): 25 fps = every frame 2 refreshes; 30 fps = 2,2,1 mix at exactly 30/s. iPad (120 Hz, `PRESENT_PACE_LOG=1`, gameplay): 40 fps = 99.9% of frames held exactly 3 refreshes, 39.8 flips/s; 30 fps = 99.8% held exactly 4, 30.0 flips/s. A few late frames only in the first 15 s (loading). |
 | 8 | Audio read index follows notify events | **Skipped.** inFAMOUS never registers an audio notify queue (no `cellAudioCreateNotifyEventQueue` / `SetNotifyEventQueue`); it polls the read index of its two ports (8 ch x 8 and 8 ch x 16 blocks). Nothing to follow. Tried code kept outside git: `$WORK_DIR/nfs8-audio-sync-index.diff`. Tool for audio A/B: `$WORK_DIR/tools/audiophase.py <run>` (holes per `PS3_AB` phase). Mac noise check: two equal phases differed by +9 +- 6 holes per 5 s, so Mac audio A/B needs many phases. |
 | 9 | Resolution: depth fixes + live change | Apple. **Depth:** a depth target's scale comes from the last pass that *wrote* it, not the last bind (`RSCALE_ZFIX=0` = old); depth copies clamp to the target before scaling (`RSCALE_CLAMPFIX=0` = old); `RSCALE_DEBUG=1` logs `[rscale]`. inFAMOUS at 75%: gameplay looks the same with both rules (its scene depth 01010000 is also written by a 256x256 pass, so a bind-only rule can flip it, but no visible band either way). **Live:** "Resolution" now changes at once in the iOS/tvOS menu, the Settings page and a new Mac Graphics menu section (720p/630p/540p/450p/360p). `RENDER_SCALE_LIVE=1` (set by the apps unless `RENDER_SCALE_PHASE` is set; `=0` = read at start): the request is taken at the next present and 1280x720 targets are remade at the new size when next bound. At 100% the present path is unchanged. Test: `RENDER_SCALE_SCRIPT="<secs>:<percent>,..."`. Apple TV Simulator: menu script 75 -> 50 -> 100% on the title screen, each frame whole, no crash. Mac (`RENDER_SCALE_SCRIPT=100:75,140:50,180:100,215:62.5,245:87.5`, 280 s): all five changes taken at the next present, gameplay shots whole at every scale, no crash, audio clean. tvOS device build compiles. |
 | M | Shader cache (MSL on disk) + 0x1FEC check | Apple. Probe `PS3RECOMP_METAL_COMPILE_STATS=1`: HLSL->MSL translation is the slow step (~14 ms each, 200 programs = 3.0 s on the render thread in 4 min, 75 steps of 16+ ms, max 100 ms); MSL compile 0.3 ms, PSO 0.35 ms. New disk cache of translated MSL, one folder per build id (LC_UUID). On in the iOS/tvOS app and the Mac .app (Library/Caches); terminal runs only with `MSL_CACHE_DIR=<dir>`; `MSL_CACHE=0` off; `MSL_CACHE_VERIFY=1` checks. Mac: cold 3007 ms, warm 49 ms, slow steps 75 -> 0. Verify: 200 checked, 0 differ. 2.1 MB. `rsx-fp-gamma` skipped: 0x1FEC is 0 on all 8686 traced gameplay draws. |
@@ -229,7 +300,8 @@ Patches: `~/Work/handoff-infamous/nfs-reference/source/tools/patches`.
 | perf overlay | Done (70ff32a): on-screen stats, Off / FPS / Full (in-game menu, Settings page, `PERF_STATS=0/1/2`). |
 | spurs-guard-kick | Skipped: no SPURS job chains in inFAMOUS, only `AddWorkload`. |
 | ppu-stack-guard | Skipped: fixes an NFS-only crash. |
-| audio-receiver-qos / wait, spu-thread-qos | Need an iPad A/B (iPad not reachable yet). |
+| audio-receiver-qos / wait | Skipped: both act on the thread that receives cellAudio notify events; inFAMOUS registers none (see row 8). |
+| spu-thread-qos | Switch added (879bba7): `SPU_THREAD_QOS=ut\|df\|in\|ui` (Apple, test; unset = inherit, as before). inFAMOUS has one SPU thread group: the Bink decoder (tid 0x2000, also plays the billboard TVs). Mac: `[spu-qos] ... ut (0)`. iPad A/B: see below. |
 | Mobile 4 ms pump | Already here: `IOS_PUMP_MS=4`. |
 | RecompSaves | Not ported: inFAMOUS saves through cellSaveData already. |
 | gcm-stall-backtrace | Done: flip stall watch, see row 11. |
