@@ -1121,7 +1121,26 @@ SPU_GATE int g_spu_drain_fastret_pub = -1;          /* mirror of spu_drain.c s_d
 #else
 extern SPU_THREAD_LOCAL int g_irq_live_n;            /* spu_drain.c: irq frames registered on this thread */
 #endif
-#if !defined(SPU_DRAIN_IMPL) && !defined(SPU_DRAIN_CALL_OUTLINE)
+#if !defined(SPU_DRAIN_IMPL) && !defined(SPU_DRAIN_CALL_OUTLINE) && defined(SPU_HOT_FAST) && !defined(SPU_DRAIN_INL_OLD)
+/* Apple arm64 (12-04 CPU trims): the same tests with ONE hot-block read. The two-read form below re-did the
+ * whole lookup for g_irq_live_n (g_spu_hot_key load + test, TPIDRRO_EL0 read, slot load + test: ~6 instructions
+ * at every lifted call return), because the first read's slow-path call merges back in front of it. Same
+ * fields of the same block, same order. -DSPU_DRAIN_INL_OLD = the two-read form (compiled; no run-time switch:
+ * a switch here would cost what it saves). */
+static inline __attribute__((always_inline)) void spu_drain_call_inl(spu_context* ctx, uint32_t return_pc)
+{
+    if (__builtin_expect(g_spu_drain_fastret_pub > 0, 1)) {
+        const spu_hot_tls* const h = spu_hot();
+        if (__builtin_expect(!h->tramp && ((ctx->pc ^ return_pc) & SPU_LS_MASK) == 0 && !ctx->irq_frame &&
+                             ctx->host_depth + 64u < g_spu_depth_lim && h->irq_live_n == 0, 1)) {
+            ctx->drain_ret_pc = 0;
+            return;
+        }
+    }
+    (spu_drain_call)(ctx, return_pc);
+}
+#  define spu_drain_call(c, r) spu_drain_call_inl((c), (r))
+#elif !defined(SPU_DRAIN_IMPL) && !defined(SPU_DRAIN_CALL_OUTLINE)
 static inline __attribute__((always_inline)) void spu_drain_call_inl(spu_context* ctx, uint32_t return_pc)
 {
     if (__builtin_expect(g_spu_drain_fastret_pub > 0 && !g_spu_trampoline_fn &&
