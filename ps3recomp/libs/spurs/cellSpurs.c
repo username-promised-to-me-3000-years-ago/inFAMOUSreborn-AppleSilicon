@@ -4265,7 +4265,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             /* v60b telemetry: share of wall time this kernel thread spent in passes that
              * found work vs passes that found nothing (spin). PS3_TELEM=0 off. */
             static SPU_PM_TLS LONGLONG t_pass0 = 0, t_win0 = 0, t_busy = 0, t_idle = 0;
-            { static int s_tm = -1; if (s_tm < 0) { const char* e = getenv("PS3_TELEM"); s_tm = (e && *e == '0') ? 0 : 1; }
+            static int s_tm = -1;
+            { if (s_tm < 0) { const char* e = getenv("PS3_TELEM"); s_tm = (e && *e == '0') ? 0 : 1; }
               if (s_tm) {
                 if (t_pass0) { if (k_busy_pass) t_busy += now.QuadPart - t_pass0; else t_idle += now.QuadPart - t_pass0; }
                 if (!t_win0) t_win0 = now.QuadPart;
@@ -4395,6 +4396,11 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 #endif
                 }
             }
+#if defined(__APPLE__)
+            /* Apple: t_pass0 is only read by the telemetry above; with PS3_TELEM=0 (the launcher's default)
+             * this was a second clock read on every kernel pass (~2 % of the busiest kernel thread). */
+            if (s_tm)
+#endif
             { LARGE_INTEGER tp; QueryPerformanceCounter(&tp); t_pass0 = tp.QuadPart; }
         }
         k_busy_pass = 0;

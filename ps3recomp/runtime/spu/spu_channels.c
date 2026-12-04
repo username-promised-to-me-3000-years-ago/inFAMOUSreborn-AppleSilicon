@@ -460,8 +460,38 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
      * SPU_FLOAT_MODE=0 keeps the host default. */
     static int s_fmode = -1;
     if (s_fmode < 0) { const char* e = getenv("SPU_FLOAT_MODE"); s_fmode = (e && *e == '0') ? 0 : 1; }
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* Apple arm64 (FPCR1): sse2neon's _mm_getcsr/_mm_setcsr are fegetround + an FPCR read, then
+     * fesetround (libm: read + FPCR write) + a second FPCR write for FZ, and the same again to restore.
+     * An FPCR write stalls the FP pipe: ~3 % of the busiest SPURS kernel thread (Mac profile 12-04),
+     * which runs the policy module ~1M times a second. Same bits (RMode 22-23 = toward zero, FZ 24 =
+     * flush/denormals zero), now one write in and one out, each only when the value differs (a nested
+     * run already has them). Other FPCR bits are never touched in between. SPU_FPCR1=0 = sse2neon path;
+     * SPU_FPCR1_PHASE=0|1 = on only in PS3_AB phases of that parity. */
+    static int s_fpcr1 = -1, s_fpcr1_phase = -1;
+    if (__builtin_expect(s_fpcr1 < 0, 0)) {
+        const char* e = getenv("SPU_FPCR1");
+        const char* p = getenv("SPU_FPCR1_PHASE");
+        s_fpcr1_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+        s_fpcr1 = !(e && *e == '0');
+        fprintf(stderr, "[spu] FPCR1 (one FPCR write per SPU run entry/exit): %s%s\n", s_fpcr1 ? "on" : "off (SPU_FPCR1=0)",
+                s_fpcr1 && s_fpcr1_phase >= 0 ? (s_fpcr1_phase ? " in odd PS3_AB phases" : " in even PS3_AB phases") : "");
+    }
+    const int fpcr1 = s_fpcr1 && (s_fpcr1_phase < 0 || (g_ab_phase & 1) == s_fpcr1_phase);
+    uint64_t saved_fpcr = 0;
+    unsigned int saved_csr = 0;
+    if (fpcr1) {
+        __asm__ __volatile__("mrs %0, fpcr" : "=r"(saved_fpcr));
+        const uint64_t spu_fpcr = saved_fpcr | 0x01C00000ull;   /* RMode = 0b11 (RZ), FZ = 1 */
+        if (s_fmode && spu_fpcr != saved_fpcr) __asm__ __volatile__("msr fpcr, %0" :: "r"(spu_fpcr));
+    } else {
+        saved_csr = _mm_getcsr();
+        if (s_fmode) _mm_setcsr((saved_csr & ~0x6000u) | 0x6000u | 0x8000u | 0x0040u);
+    }
+#else
     const unsigned int saved_csr = _mm_getcsr();
     if (s_fmode) _mm_setcsr((saved_csr & ~0x6000u) | 0x6000u | 0x8000u | 0x0040u);
+#endif
     /* v156: fast halt pad (see spu_fast_halt_init); the frame's mode is fixed before it is armed. */
     int fast_halt = s_spu_fast_halt;
     if (__builtin_expect(fast_halt < 0, 0)) fast_halt = spu_fast_halt_init();
@@ -515,7 +545,15 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
         SPU_DRAIN(ctx);
     }
     spu_irq_live_reset(irq_live_mark);
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (fpcr1) {
+        uint64_t cur_fpcr;
+        __asm__ __volatile__("mrs %0, fpcr" : "=r"(cur_fpcr));
+        if (s_fmode && cur_fpcr != saved_fpcr) __asm__ __volatile__("msr fpcr, %0" :: "r"(saved_fpcr));
+    } else if (s_fmode) _mm_setcsr(saved_csr);
+#else
     if (s_fmode) _mm_setcsr(saved_csr);
+#endif
     yz_lockstep_unregister(ctx);   /* leave the ring; hand the token onward */
     s_spu_halt_armed = outer_armed;
     s_spu_halt_fastmode = outer_fast;
