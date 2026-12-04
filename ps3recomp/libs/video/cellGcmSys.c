@@ -1684,7 +1684,8 @@ static int gcm_dcoal_active(void)
 #include <mach/task.h>
 #include <mach/thread_act.h>
 #include <mach/mach_port.h>
-#include <mach/mach_vm.h>
+/* vm_deallocate: <mach/vm_map.h> clashes with the win32 shim (vm_protect), mach_vm.h is macOS only */
+extern kern_return_t vm_deallocate(vm_map_t target_task, vm_address_t address, vm_size_t size);
 #include <mach-o/dyld.h>
 /* Set by the app shell (infamous-recomp main.cpp, iOS): 1 while the frame clock is parked
  * (background, in-game menu). NULL: never parked. */
@@ -1739,7 +1740,7 @@ static void sw_threads(int all)
         sw_bt(pt, NULL);
     }
     for (unsigned i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), th[i]);
-    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)th, n * sizeof(thread_act_t));
+    vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)th, n * sizeof(thread_act_t));
 }
 static void sw_report(unsigned long long age, u32 flips, int all)
 {
