@@ -167,6 +167,44 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-04 (night) — SPU region merge (spu_merge.py, PORT_SPU_MERGE): small iPad gain, kept
+
+- **Idea:** the lifted SPU job code is one C function per piece; pieces hand off
+  through `SPU_XFER` (musttail). Every hop writes the cached SPU registers back to
+  `ctx` and the next piece loads them again. Loops pay that each turn.
+- **Tool:** `ps3recomp/tools/spu_merge.py <jobmod dir>` writes `spu_recomp_rm.c`
+  (git-ignored, game-derived) from `spu_recomp.c` at build time: a loop head's
+  function also holds the pieces of its loop, as labels. A hop inside the region
+  is `if (SPU_HOP_LOCAL(ctx, pc)) goto loc_m<pc>;` (same gate test and per-hop
+  work as `SPU_XFER`, `spu_context.h`), else the old transfer. Then
+  `spu_regcache.py` caches registers over the whole region.
+  `--chains` (test) also merges single-entry chains. 9438 function pairs, 21 images.
+- **Runtime** (`spu_channels.c`): rm twins are served in place of rc twins.
+  `SPU_MERGE=0` = rc twins, `SPU_MERGE_PHASE=0|1` = in-run A/B. CMake
+  `PORT_SPU_MERGE` (Apple only, ON), `PORT_SPU_MERGE_ARGS` (test).
+- **First form was slower:** Mac in-run A/B -0.60 ± 0.48 fps (-5.4 %,
+  `runs/20261204-173658-mphase`), iPad -0.64 ± 0.12 (`runs/20261204-175813-ipad-merge`).
+  **Cause:** in a loop region the "may be dirty" set grows to every register the
+  loop writes, so every exit wrote back ~90 registers: 2x the code, ~5x the
+  stack spills.
+- **Fix:** `SPU_RC_FLUSH;` before each hop (new `'f'` line kind in
+  `spu_regcache.py`: write back the dirty registers, keep the locals, dirty =
+  empty), and a failed hop goes straight to the trampoline (no second gate test).
+  `--no-flush` / `--no-cold` (test) = old form. The rc twins come out byte for
+  byte the same (all 31 compared). Code: rm `__text` 8.1 MB vs 6.7 MB for the
+  jobmod rc twins (binary +8 MB).
+- **Results, fixed form:** Mac in-run A/B +0.32 ± 0.62 (noise,
+  `runs/20261204-174831-mphase-fl`). **iPad in-run A/B +0.20 ± 0.08 fps
+  (+0.45 %, n=18, `runs/20261204-184551-ipad-mergefl`).** Small, kept on.
+- Checks: save/load with merge on (build-mac-ss, `runs/20261204-175727-ssmerge`):
+  36 threads saved and resumed, flips go on. Boot to title same with
+  `SPU_MERGE=1` and `0` (`runs/20261204-18*-boot-m{1,0}`). Gameplay frames match
+  merge off (`runs/20261204-183128-merge3-game` vs `-165112-merge0-game`).
+- Notes: the Mac ran at load average 800–950 (other projects' simulators):
+  boot to title took ~100 s, and Mac A/B is noise. A fresh build misses the MSL
+  cache, so the first run has shader stalls (`[stallbt]` = glslang on the frame clock).
+- Next to try: `PORT_SPU_MERGE_ARGS=--chains` with the fixed form, iPad in-run A/B.
+
 ## 2026-12-04 (evening) — SPU float mode in one FPCR write (FPCR1); one clock read less per SPURS pass
 
 - **Cause 1:** `spu_run_with_halt` set the SPU float mode with sse2neon
@@ -192,7 +230,10 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
   kernel HOT, no nap). On iOS (lean mode) ~27 % CPU.
 - New tool: `$WORK_DIR/tools/appcallers.py <tp.xml> <thread> <bin> <leaf> [N]`:
   first app frame above a system leaf (like `tlvcallers.py`, any leaf).
-- iPad A/B pending (iPad unavailable): `ios_phase.sh fpcr1 SPU_FPCR1_PHASE=1`.
+- **iPad in-run A/B** (`runs/20261204-185427-ipad-fpcr1b`, iPad in a slow spell, ~45 fps):
+  +1.12 ± 0.64 fps, but one off phase dropped to 32.7. Without it about +0.26 ± 0.25.
+  Neutral to small gain. Kept on (fewer FPCR writes, same mode).
+  (First try, `-180628-ipad-fpcr1`, lost its log: the pull failed.)
 
 ## 2026-12-04 (evening) — SPU thread-locals round 2 (TLV2)
 
@@ -210,7 +251,10 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
   call 2.7 %, lifted `g_trampoline_fn` ~3.7 %, vm writes 0.7 %). The main thread waits
   on SPU jobs, so this is not the iPad limit. Lifted SPU `s_ibf_c` caches: ~0.4 % in all
   (generated code, would need a lifter flag).
-- iPad ABBA pending (iPad unavailable): `ios_ab.sh "t2on1:" "t2off1:TLV2=0" "t2off2:TLV2=0" "t2on2:"`.
+- **iPad ABBA** (`runs/20261204-18*-ipad-t2*`): on 46.4 / 43.9, off 45.5 / 46.1 flips/s.
+  Pairs +0.9 and -2.2. The iPad had slowed to ~45 fps after an hour of tests
+  (thermal state still 0), so ABBA drift swamps it. No result. Kept on (less work
+  in the Mac profile). `TLV2` is start-only, so no in-run A/B.
 
 ## 2026-12-04 (evening) — Apple host clock (CLOCK_MONOTONIC_RAW)
 
@@ -228,7 +272,10 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 - Mac A/B (`ab_mac.sh`): 58.7 / 64.9 / 46.9 / 59.8 (raw / mono / mono / raw), too noisy
   (user active on the Mac). No result.
 - iPad ABBA: battery ran low in the middle (`runs/20261204-14*-ipad-*`), not valid.
-  iPad then "unavailable". To redo: `ios_ab.sh "raw1:" "mono1:MONO_RAW=0" "mono2:MONO_RAW=0" "raw2:"`.
+  iPad then "unavailable".
+- **iPad ABBA (redone 17:33):** raw 54.6 / 54.4, old clock 54.2 / 54.0 flips/s
+  (`runs/20261204-17*-ipad-{raw,mono}*`). +0.4 in both pairs (+0.7 %): small,
+  same sign, within ABBA noise. Kept on.
 - Save/load on the Mac (build-mac-ss, `MENU_SCRIPT="40:save,60:load0"`): works.
 
 ## 2026-12-04 (afternoon) — RSX trims round 19: GEOCS_RDEDUP, PLAN_LIGHT; RSX no longer the iPad limit
