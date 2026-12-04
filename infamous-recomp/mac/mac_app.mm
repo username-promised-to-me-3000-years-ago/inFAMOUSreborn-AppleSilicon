@@ -16,6 +16,9 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+#include <crt_externs.h>
+#include <errno.h>
+#include <mach-o/dyld.h>
 #include <math.h>
 #include <pthread.h>
 #include <string>
@@ -36,6 +39,7 @@ static NSString* data_dir(void)
 }
 
 static void start_app(void);
+extern "C" void port_ss_boot_late(void);   /* ppu_ss_probe.cpp */
 
 static bool in_app_bundle(void)
 {
@@ -49,6 +53,11 @@ extern "C" void port_mac_app_init(void)
         if (!in_app_bundle()) return;
         NSString* d = data_dir();
         chdir(d.fileSystemRepresentation);
+        /* Save states (PORT_SAVE_STATES builds): <data folder>/saves. A value already set wins. */
+        NSString* saves = [d stringByAppendingPathComponent:@"saves"];
+        [NSFileManager.defaultManager createDirectoryAtPath:saves withIntermediateDirectories:YES attributes:nil error:nil];
+        setenv("SS_DIR", saves.fileSystemRepresentation, 0);
+        port_ss_boot_late();   /* a load asked for by the last run (Game > Load State) */
         /* Started from Finder: stdout/stderr are /dev/null. Keep a terminal
          * or a redirect as it is. */
         struct stat st;
@@ -363,6 +372,258 @@ static NSTextField* label(NSString* s, CGFloat size, NSFontWeight w, NSColor* c)
 }
 @end
 
+/* ------------------------------------------------------------------------- */
+/* Save states (PORT_SAVE_STATES builds, ppu_ss_probe.cpp; other builds: none of
+ * this shows). The .app keeps them in <data folder>/saves (SS_DIR); a terminal
+ * run only with SS_DIR=<dir>.
+ *   Game > Save State (Cmd-S): save.ss.
+ *   Game > Load State (Cmd-L) / Load Quit Save: save.ss / auto.ss. A load only
+ *   works at process start: it leaves the marker (port_ss_load_next) and the
+ *   process starts again in place (execv), which loads it.
+ *   Quitting (Cmd-Q, the Dock, log out, closing the game window) saves auto.ss first.
+ *   At start a usable auto.ss (this build's) brings "Resume where you left
+ *   off?". SS_RESUME=1 resumes, SS_RESUME=0 never asks; a headless run never
+ *   asks.
+ *   MENU_SCRIPT="<secs>:<step>,..." (test; steps save, load0, load1, quit):
+ *   those menu actions at those seconds after the game starts.
+ *   MENU_SCRIPT_NEXT: the MENU_SCRIPT of the start after a load. */
+extern "C" int  port_ss_available(void);
+extern "C" int  port_ss_dir(char* out, size_t n);
+extern "C" int  port_ss_save_async(const char* path, void (*done)(int ok, void* user), void* user);
+extern "C" int  port_ss_save_busy(void);
+extern "C" int  port_ss_load_next(const char* name);
+extern "C" int  port_ss_resume_offer(void);
+extern "C" int  port_ss_resume_take(int yes);
+
+static const char* const kSaveFile[2] = { "save.ss", "auto.ss" };
+static volatile int s_game_started;   /* the game thread runs: a save makes sense */
+static volatile int s_quitting;
+static int s_headless;                /* no window, no AppKit loop: no notes, no dialogs */
+
+static NSString* ss_path(int slot)
+{
+    char d[1024];
+    if (!port_ss_dir(d, sizeof d)) return nil;
+    return [[NSString stringWithUTF8String:d] stringByAppendingPathComponent:@(kSaveFile[slot])];
+}
+
+static NSDate* ss_date(int slot)
+{
+    NSString* p = ss_path(slot);
+    NSDictionary* a = p ? [NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] : nil;
+    return a.fileModificationDate;
+}
+
+static NSString* when(NSDate* d)
+{
+    NSDateFormatter* f = [NSDateFormatter new];
+    f.dateStyle = NSDateFormatterMediumStyle;
+    f.timeStyle = NSDateFormatterShortStyle;
+    f.doesRelativeDateFormatting = YES;
+    return [f stringFromDate:d];
+}
+
+/* A short note under the window title ("Saving…", "State saved"). Main thread. */
+static void show_note(NSString* s)
+{
+    NSWindow* w = NSApp.mainWindow ?: NSApp.keyWindow ?: NSApp.windows.firstObject;
+    if (!w) return;
+    if (@available(macOS 11.0, *)) {
+        w.subtitle = s;
+        static unsigned gen;
+        const unsigned g = ++gen;
+        if (![s hasSuffix:@"…"])
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (gen == g) w.subtitle = @"";
+            });
+    }
+}
+
+static void note_async(NSString* s)
+{
+    if (!s_headless) dispatch_async(dispatch_get_main_queue(), ^{ show_note(s); });
+}
+
+/* Runs on the save thread when a save ends. user: 0 menu save, 1 quit save. */
+static void save_done(int ok, void* user)
+{
+    if ((intptr_t)user == 1) {
+        fprintf(stderr, "[mac] quit: %s\n", ok ? "saved auto.ss" : "the save FAILED, quitting anyway");
+        fflush(NULL);
+        _exit(0);
+    }
+    note_async(ok ? @"State saved" : @"Save failed");
+}
+
+static int can_save(void) { return s_game_started && port_ss_available(); }
+
+static void menu_save(void)
+{
+    NSString* p = ss_path(0);
+    if (!can_save() || !p || s_quitting) return;
+    if (!port_ss_save_async(p.fileSystemRepresentation, save_done, (void*)0)) {
+        note_async(@"A save is still running");
+        return;
+    }
+    note_async(@"Saving…");
+}
+
+static void* quit_watchdog(void*)
+{
+    sleep(30);
+    fprintf(stderr, "[mac] quit: the save took over 30 s, quitting\n");
+    fflush(NULL);
+    _exit(0);
+}
+
+static void* quit_thread(void*)
+{
+    pthread_setname_np("quit-save");
+    pthread_t w;
+    if (pthread_create(&w, NULL, quit_watchdog, NULL) == 0) pthread_detach(w);
+    while (port_ss_save_busy()) usleep(20000);   /* a menu save first */
+    NSString* p = ss_path(1);
+    if (!p || !port_ss_save_async(p.fileSystemRepresentation, save_done, (void*)1)) save_done(0, (void*)1);
+    return NULL;
+}
+
+/* Quit with a save of auto.ss. Any thread. */
+static void quit_saving(void)
+{
+    if (__atomic_exchange_n(&s_quitting, 1, __ATOMIC_ACQ_REL)) return;
+    fprintf(stderr, "[mac] quit: saving auto.ss\n");
+    note_async(@"Saving…");
+    pthread_t t;
+    if (pthread_create(&t, NULL, quit_thread, NULL) == 0) pthread_detach(t);
+    else save_done(0, (void*)1);
+}
+
+/* Starts this program again in place; the new start reads the load marker. */
+static void relaunch(void)
+{
+    char path[4096];
+    uint32_t n = sizeof path;
+    if (_NSGetExecutablePath(path, &n) != 0) { fprintf(stderr, "[mac] restart: no program path\n"); _exit(1); }
+    unsetenv("SS_LOAD");
+    const char* next = getenv("MENU_SCRIPT_NEXT");
+    if (next && *next) { setenv("MENU_SCRIPT", next, 1); unsetenv("MENU_SCRIPT_NEXT"); }
+    else unsetenv("MENU_SCRIPT");   /* the script ran in this start */
+    fprintf(stderr, "[mac] starting again to load the save\n");
+    fflush(NULL);
+    execv(path, *_NSGetArgv());
+    fprintf(stderr, "[mac] restart failed (errno %d)\n", errno);
+    _exit(1);
+}
+
+static void do_load(int slot)
+{
+    if (!port_ss_load_next(kSaveFile[slot])) {
+        fprintf(stderr, "[mac] load %s: no marker written\n", kSaveFile[slot]);
+        note_async(@"Load failed");
+        return;
+    }
+    fprintf(stderr, "[mac] load %s\n", kSaveFile[slot]);
+    relaunch();
+}
+
+static void* script_thread(void* p)
+{
+    pthread_setname_np("menu-script");
+    char* s = (char*)p;
+    const double t0 = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+    char* save = NULL;
+    for (char* tok = strtok_r(s, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        const char* c = strchr(tok, ':');
+        if (!c) continue;
+        const double at = atof(tok);
+        for (;;) {
+            const double now = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9 - t0;
+            if (now >= at) break;
+            usleep((useconds_t)fmin(200000.0, (at - now) * 1e6));
+        }
+        c++;
+        fprintf(stderr, "[mac] menu script %.0f s: %s\n", at, c);
+        if (!strcmp(c, "save")) menu_save();
+        else if (!strcmp(c, "load0") || !strcmp(c, "load1")) do_load(c[4] - '0');
+        else if (!strcmp(c, "quit")) quit_saving();
+    }
+    return NULL;
+}
+
+/* "Resume where you left off?" before the game starts. */
+static void resume_ask(void)
+{
+    if (port_ss_resume_offer() != 1) return;
+    const char* r = getenv("SS_RESUME");
+    if (r && *r == '1') { port_ss_resume_take(1); return; }
+    if (s_headless) { port_ss_resume_take(0); return; }
+    start_app();
+    if (@available(macOS 14.0, *)) [NSApp activate];
+    else                           [NSApp activateIgnoringOtherApps:YES];
+    NSAlert* a = [NSAlert new];
+    a.messageText = @"Resume where you left off?";
+    NSDate* d = ss_date(1);
+    a.informativeText = d ? [NSString stringWithFormat:@"Saved %@.", when(d)] : @"";
+    [a addButtonWithTitle:@"Resume"];
+    [a addButtonWithTitle:@"New Start"].keyEquivalent = @"\033";
+    fprintf(stderr, "[mac] asking: resume auto.ss?\n");
+    port_ss_resume_take([a runModal] == NSAlertFirstButtonReturn);
+}
+
+@interface PortSaveMenu : NSObject <NSMenuItemValidation, NSWindowDelegate, NSApplicationDelegate>
+@end
+@implementation PortSaveMenu
+- (void)saveState:(id)sender
+{
+    menu_save();
+}
+- (void)loadState:(NSMenuItem*)item
+{
+    const int slot = item.tag ? 1 : 0;
+    NSDate* d = ss_date(slot);
+    if (!d) return;
+    NSAlert* a = [NSAlert new];
+    a.messageText = slot ? @"Load the save from when you last quit?" : @"Load the saved state?";
+    a.informativeText = [NSString stringWithFormat:@"Saved %@. The game starts again from there; "
+                                                   @"progress since then is lost.", when(d)];
+    [a addButtonWithTitle:@"Load"];
+    [a addButtonWithTitle:@"Cancel"];
+    NSWindow* w = NSApp.mainWindow ?: NSApp.keyWindow;
+    void (^go)(NSModalResponse) = ^(NSModalResponse r) {
+        if (r == NSAlertFirstButtonReturn) do_load(slot);
+    };
+    if (w) [a beginSheetModalForWindow:w completionHandler:go];
+    else   go([a runModal]);
+}
+/* Every quit (Cmd-Q, the Dock, log out): save auto.ss first; save_done ends the process. */
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)app
+{
+    if (!can_save()) return NSTerminateNow;
+    quit_saving();
+    return NSTerminateLater;
+}
+- (BOOL)windowShouldClose:(NSWindow*)w
+{
+    if (!can_save()) return YES;
+    quit_saving();
+    return NO;
+}
+- (BOOL)validateMenuItem:(NSMenuItem*)item
+{
+    const int busy = port_ss_save_busy() || s_quitting;
+    if (item.action == @selector(saveState:)) return can_save() && !busy;
+    if (item.action == @selector(loadState:)) {
+        NSDate* d = ss_date(item.tag ? 1 : 0);
+        NSString* t = item.tag ? @"Load Quit Save" : @"Load State";
+        item.title = d ? [NSString stringWithFormat:@"%@ (%@)", t, when(d)] : t;
+        return d && !busy;
+    }
+    return YES;
+}
+@end
+
+static PortSaveMenu* s_save_menu;
+
 /* The app menu (the Metal backend's window comes without one). */
 static void build_menu(void)
 {
@@ -378,6 +639,27 @@ static void build_menu(void)
     [app addItem:NSMenuItem.separatorItem];
     [app addItemWithTitle:@"Quit inFamous" action:@selector(terminate:) keyEquivalent:@"q"];
     appItem.submenu = app;
+    if (port_ss_available()) {   /* save-state build: Game menu, Quit saves first */
+        s_save_menu = [PortSaveMenu new];
+        NSApp.delegate = s_save_menu;   /* applicationShouldTerminate: (NSApp keeps it weak; s_save_menu holds it) */
+        NSMenuItem* gameItem = [NSMenuItem new];
+        [bar addItem:gameItem];
+        NSMenu* game = [[NSMenu alloc] initWithTitle:@"Game"];
+        [game addItemWithTitle:@"Save State" action:@selector(saveState:) keyEquivalent:@"s"].target = s_save_menu;
+        NSMenuItem* l0 = [game addItemWithTitle:@"Load State" action:@selector(loadState:) keyEquivalent:@"l"];
+        l0.target = s_save_menu;
+        l0.tag = 0;
+        NSMenuItem* l1 = [game addItemWithTitle:@"Load Quit Save" action:@selector(loadState:) keyEquivalent:@""];
+        l1.target = s_save_menu;
+        l1.tag = 1;
+        gameItem.submenu = game;
+        /* The game window (made by the Metal backend, no delegate): closing it quits with a save. */
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:nil
+                                                    usingBlock:^(NSNotification* n) {
+            NSWindow* w = n.object;
+            if (s_game_started && !w.delegate) w.delegate = s_save_menu;
+        }];
+    }
     NSMenuItem* winItem = [NSMenuItem new];
     [bar addItem:winItem];
     NSMenu* wm = [[NSMenu alloc] initWithTitle:@"Window"];
@@ -471,7 +753,15 @@ extern "C" int port_mac_run_game(int (*fn)(void*), void* arg)
         }
     }
     const char* hl = getenv("PS3RECOMP_METAL_HEADLESS");
-    if (hl && *hl && *hl != '0') return fn(arg);
+    s_headless = hl && *hl && *hl != '0';
+    if (port_ss_available()) {
+        resume_ask();
+        const char* ms = getenv("MENU_SCRIPT");
+        pthread_t st;
+        if (ms && *ms && pthread_create(&st, NULL, script_thread, strdup(ms)) == 0) pthread_detach(st);
+    }
+    s_game_started = 1;
+    if (s_headless) return fn(arg);
     static PortMacGame g;
     g = { fn, arg };
     pthread_attr_t attr;
