@@ -797,12 +797,33 @@ void dep_dump_job(uint32_t ea, int idx)
 static DepEv g_dep_ring[DEP_RING];
 static volatile long long g_dep_seq = 0;
 static int s_dep_on = -1; static uint32_t s_dep_tag = 0x0005, s_dep_mask = 0xF0FF;   /* v31g: tag = (wid << 8) | 05 */
+#if defined(__APPLE__)
+/* DEP_GATE (ppu_loader.cpp VM_WRITE_COH): public mirror of s_dep_on, -1 until decided (and with DEP_GATE=0). */
+volatile int g_dep_on_pub = -1;
+static int s_dep_gate = -1, s_dep_gate_phase = -1;
+static void dep_gate_publish(void)
+{
+    if (s_dep_gate < 0) {
+        const char* e = getenv("DEP_GATE");
+        const char* p = getenv("DEP_GATE_PHASE");
+        s_dep_gate = !(e && *e == '0');
+        s_dep_gate_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+        fprintf(stderr, "[dep] DEP_GATE (out-of-line guest stores skip the off trace): %s%s\n",
+                s_dep_gate ? "on" : "off (DEP_GATE=0)",
+                s_dep_gate && s_dep_gate_phase >= 0 ? (s_dep_gate_phase ? " in odd PS3_AB phases" : " in even PS3_AB phases") : "");
+    }
+    if (s_dep_gate && s_dep_on >= 0 && (s_dep_gate_phase < 0 || (g_ab_phase & 1) == s_dep_gate_phase)) g_dep_on_pub = s_dep_on;
+}
+#endif
 int dep_trace_on(void)
 {
     /* v32: default OFF (it costs every SPU atomic / PUT / PPU store); DEP_TRACE=1 for freeze hunts */
     if (s_dep_on < 0) { const char* e = getenv("DEP_TRACE"); s_dep_on = (e && *e == '1') ? 1 : 0;
         const char* t = getenv("DEP_TAG"); if (t) { s_dep_tag = (uint32_t)strtoul(t, 0, 16) & 0xFFFFu; s_dep_mask = 0xFFFF; }
         fprintf(stderr, "[dep] dependency-counter write trace %s (low16 & %04X == %04X, v31g)\n", s_dep_on ? "ON" : "off", s_dep_mask, s_dep_tag); }
+#if defined(__APPLE__)
+    if (g_dep_on_pub < 0) dep_gate_publish();
+#endif
     return s_dep_on;
 }
 /* old/new are GUEST (big-endian-decoded) values. */
@@ -4750,5 +4771,8 @@ void spu_cpu_trims_ab_phase(int phase)
 #endif
 #if defined(SPU_HOT_FAST) && !defined(SPU_IBF_MEMO_OLD)
     if (s_ibf_memo_on && s_ibf_memo_phase >= 0 && g_spu_ibf_memo >= 0) g_spu_ibf_memo = (phase & 1) == s_ibf_memo_phase ? s_ibf_memo_on : 0;
+#endif
+#if defined(__APPLE__)
+    if (s_dep_gate > 0 && s_dep_gate_phase >= 0 && s_dep_on >= 0) g_dep_on_pub = (phase & 1) == s_dep_gate_phase ? s_dep_on : -1;
 #endif
 }

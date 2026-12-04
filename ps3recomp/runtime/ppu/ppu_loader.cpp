@@ -1676,9 +1676,21 @@ static inline void vm_dep_note_small(uint32_t a, const uint8_t* src, uint32_t n)
     dep_note_span(w, ow, nw, 4, 7, g_active_ctx ? (uint32_t)g_active_ctx->lr : 0u,
                   g_active_ctx ? (uint32_t)g_active_ctx->thread_id : 0u);
 }
+#if defined(__APPLE__)
+/* Apple (DEP_GATE, 12-04): DEP_TRACE is off in play, yet every out-of-line guest store (HLE writes, the TOC guard
+ * of each HLE call, ...) read g_active_ctx twice (a _tlv_get_addr call each on Apple) and called dep_note_span /
+ * dep_trace_on in spu_channels.c only to return at once. g_dep_on_pub mirrors the decided DEP_TRACE state
+ * (-1 not decided yet, then 0/1); 0 skips the call and its arguments. Same stores, same trace when on.
+ * DEP_GATE=0 = old path (the mirror stays -1); DEP_GATE_PHASE=0|1 (spu_cpu_trims_ab_phase). */
+extern "C" volatile int g_dep_on_pub;
+#  define VM_DEP_MAYBE() __builtin_expect(g_dep_on_pub != 0, 0)
+#else
+#  define VM_DEP_MAYBE() 1
+#endif
 #define VM_WRITE_COH(a, src, n)                                               \
     do {                                                                      \
-        if ((n) >= 4) dep_note_span((uint32_t)(a), vm_base + (uint32_t)(a),  \
+        if (!VM_DEP_MAYBE()) { }                                              \
+        else if ((n) >= 4) dep_note_span((uint32_t)(a), vm_base + (uint32_t)(a),  \
             (const uint8_t*)(src), (n), 5, g_active_ctx ? (uint32_t)g_active_ctx->lr : 0u, \
             g_active_ctx ? (uint32_t)g_active_ctx->thread_id : 0u);           \
         else vm_dep_note_small((uint32_t)(a), (const uint8_t*)(src), (n));   \
