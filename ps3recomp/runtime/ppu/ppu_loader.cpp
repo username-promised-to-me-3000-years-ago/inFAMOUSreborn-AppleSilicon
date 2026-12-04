@@ -3039,6 +3039,82 @@ static void itl_probe_274630(ppu_context* ctx)
  * their env switches, which turn this path off). Target 0, unregistered targets and the
  * depth cap still go through the impl. PS3_ICALL_FAST=0 or PS3_AB phase 2 -> old path. */
 static PPU_THREAD_LOCAL int s_icall_depth = 0;
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__clang__) && !defined(PPU_HOT_TLV)
+/* PPU_FAST_TLS (Apple arm64, 12-04 CPU trims): the indirect-call fast path below (every lifted bctrl) touched four
+ * thread-locals -- g_active_ctx, s_icall_depth, g_vcall_sp, g_trampoline_fn -- and on Darwin each is a call to
+ * _tlv_get_addr (4 per bctrl in the disassembly). This thread's addresses of those four sit in a small block whose
+ * address is kept in a pthread TSD slot of our own, read inline (TPIDRRO_EL0, as spu_hot() in spu_context.h).
+ * Same variables, same values, same order of writes; only the address lookup changed. PPU_FAST_TLS=0 = old path,
+ * PPU_FAST_TLS_PHASE=0|1 = on only in PS3_AB phases of that parity. -DPPU_HOT_TLV = old path, compiled. */
+#  define PPU_HOT_FAST 1
+#  include <pthread.h>
+struct ppu_hot_tls {
+    ppu_context** ac;          /* &g_active_ctx    */
+    void (**tf)(void*);        /* &g_trampoline_fn */
+    int* depth;                /* &s_icall_depth   */
+    int* vsp;                  /* &g_vcall_sp      */
+};
+static __thread ppu_hot_tls t_ppu_hot;
+extern "C" volatile int g_ab_phase;
+static long s_ppu_hot_slot = -1;            /* the TSD slot (constructor); -1 = unusable */
+static volatile long g_ppu_hot_key = -2;    /* >= 0 on (the slot), -1 off, -2 not decided yet */
+static int s_ppu_hot_phase = -1;            /* PPU_FAST_TLS_PHASE */
+__attribute__((constructor)) static void ppu_hot_key_init(void)
+{
+    pthread_key_t k;
+    if (pthread_key_create(&k, NULL) != 0) return;
+    void* const marker = (void*)(uintptr_t)0x5A17C0DFu;
+    pthread_setspecific(k, marker);
+    uintptr_t b;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(b));
+    void* got = ((void* const*)(b & ~(uintptr_t)7))[k];
+    const int ok = got == marker && pthread_getspecific(k) == marker;
+    pthread_setspecific(k, NULL);
+    if (ok) s_ppu_hot_slot = (long)k;
+}
+/* First use on a thread (fills its slot), and every use while undecided. nullptr = old path. The environment is
+ * read here, not in the constructor: the iOS shell sets it from a file in main. */
+__attribute__((noinline)) static ppu_hot_tls* ppu_hot_slow(void)
+{
+    if (__atomic_load_n(&g_ppu_hot_key, __ATOMIC_RELAXED) == -2) {
+        static int once = 0;
+        const char* e = getenv("PPU_FAST_TLS");
+        const char* ph = getenv("PPU_FAST_TLS_PHASE");
+        long k = (e && *e == '0') ? -1 : s_ppu_hot_slot;
+        if (k >= 0 && ph && (*ph == '0' || *ph == '1')) {
+            s_ppu_hot_phase = *ph - '0';
+            if ((g_ab_phase & 1) != s_ppu_hot_phase) k = -1;
+        }
+        __atomic_store_n(&g_ppu_hot_key, k, __ATOMIC_RELAXED);
+        if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "[ppu] fast indirect-call thread-locals: %s (TSD slot %ld%s; PPU_FAST_TLS=0 = old)\n",
+                    s_ppu_hot_slot < 0 ? "unavailable" : (e && *e == '0') ? "off" : "on",
+                    s_ppu_hot_slot, s_ppu_hot_phase >= 0 ? ", phase switch" : "");
+    }
+    if (__atomic_load_n(&g_ppu_hot_key, __ATOMIC_RELAXED) < 0) return nullptr;
+    ppu_hot_tls* p = &t_ppu_hot;
+    p->ac = &g_active_ctx; p->tf = &g_trampoline_fn; p->depth = &s_icall_depth; p->vsp = &g_vcall_sp;
+    pthread_setspecific((pthread_key_t)s_ppu_hot_slot, p);
+    return p;
+}
+static inline __attribute__((always_inline)) ppu_hot_tls* ppu_hot(void)
+{
+    const long k = g_ppu_hot_key;
+    if (__builtin_expect(k >= 0, 1)) {
+        uintptr_t b;
+        __asm__("mrs %0, tpidrro_el0" : "=r"(b));
+        ppu_hot_tls* p = ((ppu_hot_tls* const*)(b & ~(uintptr_t)7))[k];
+        if (__builtin_expect(p != nullptr, 1)) return p;
+    } else if (k == -1) return nullptr;
+    return ppu_hot_slow();
+}
+/* PS3_AB phase change (ab_thread_apple): PPU_FAST_TLS_PHASE turns the inline lookup on and off. Slots stay set. */
+extern "C" void ppu_hot_ab_phase(int phase)
+{
+    if (s_ppu_hot_phase < 0 || s_ppu_hot_slot < 0) return;
+    __atomic_store_n(&g_ppu_hot_key, (phase & 1) == s_ppu_hot_phase ? s_ppu_hot_slot : -1L, __ATOMIC_RELAXED);
+}
+#endif
 #if defined(__APPLE__)
 /* Save-state test (ppu_ss_probe.cpp, SS_REENTER): a thread unwound and re-entered through its
  * saved chain has no indirect calls open on its host stack any more. */
@@ -3192,6 +3268,36 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
     if (__builtin_expect(s_icall_fast > 0 && s_icall_fc != 0 && !(g_abx & 0x100) && !s_itl_on, 1)
         && (s_icall_fc > 0 || icall_fc_init())) {
         const uint32_t addr = (uint32_t)ctx->ctr;
+#if defined(PPU_HOT_FAST)
+        /* PPU_FAST_TLS: the same steps as below, through this thread's block of addresses. */
+        if (ppu_hot_tls* const h = ppu_hot()) {
+            int* const dp = h->depth;
+            if (__builtin_expect(g_ab_mask != s_icall_ab && addr != 0 && *dp <= 4000, 1)) {
+                const ppu_fn fn = icf_lookup(addr);
+                if (__builtin_expect(s_icall_fc == 2, 0)) icf_verify(addr, fn);
+                if (__builtin_expect(fn != nullptr, 1)) {
+                    if (__builtin_expect(g_hlestat_on > 0, 0) && ctx->thread_id == 1) g_icall_main = g_icall_main + 1;   /* v213 HLESTAT count */
+                    *h->ac = ctx;
+                    ++*dp;
+                    int* const sp = h->vsp;
+                    if (*sp < 128) g_vcall_stk[*sp] = addr;
+                    ++*sp;
+                    fn(ctx);
+                    void (**const tp)(void*) = h->tf;
+                    while (*tp) {
+                        void (*tf)(void*) = *tp;
+                        *tp = 0;
+                        tf(ctx);
+                    }
+                    if (*sp > 0) --*sp;
+                    --*dp;
+                    return;
+                }
+            }
+            ps3_indirect_call_v96(ctx);
+            return;
+        }
+#endif
         if (__builtin_expect(g_ab_mask != s_icall_ab && addr != 0 && s_icall_depth <= 4000, 1)) {
             const ppu_fn fn = icf_lookup(addr);
             if (__builtin_expect(s_icall_fc == 2, 0)) icf_verify(addr, fn);
@@ -4730,6 +4836,9 @@ static void* ab_thread_apple(void* p)
         g_ab_phase = (int)k;
 #if defined(__APPLE__)
         spu_hot_ab_phase((int)k);   /* SPU_FAST_TLS_PHASE */
+#endif
+#if defined(PPU_HOT_FAST)
+        ppu_hot_ab_phase((int)k);   /* PPU_FAST_TLS_PHASE */
 #endif
         if (nx) { const int x = xs[k % nx]; g_abx = x;
             fprintf(stderr, "[ABX] phase %u x 0x%02X (v132 factorial A/B bits)\n", k, x); }
