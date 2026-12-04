@@ -206,9 +206,35 @@ Each one tested before it is kept.
 | 9 | Resolution: depth fixes + live change | Apple. **Depth:** a depth target's scale comes from the last pass that *wrote* it, not the last bind (`RSCALE_ZFIX=0` = old); depth copies clamp to the target before scaling (`RSCALE_CLAMPFIX=0` = old); `RSCALE_DEBUG=1` logs `[rscale]`. inFAMOUS at 75%: gameplay looks the same with both rules (its scene depth 01010000 is also written by a 256x256 pass, so a bind-only rule can flip it, but no visible band either way). **Live:** "Resolution" now changes at once in the iOS/tvOS menu, the Settings page and a new Mac Graphics menu section (720p/630p/540p/450p/360p). `RENDER_SCALE_LIVE=1` (set by the apps unless `RENDER_SCALE_PHASE` is set; `=0` = read at start): the request is taken at the next present and 1280x720 targets are remade at the new size when next bound. At 100% the present path is unchanged. Test: `RENDER_SCALE_SCRIPT="<secs>:<percent>,..."`. Apple TV Simulator: menu script 75 -> 50 -> 100% on the title screen, each frame whole, no crash. Mac (`RENDER_SCALE_SCRIPT=100:75,140:50,180:100,215:62.5,245:87.5`, 280 s): all five changes taken at the next present, gameplay shots whole at every scale, no crash, audio clean. tvOS device build compiles. |
 | M | Shader cache (MSL on disk) + 0x1FEC check | Apple. Probe `PS3RECOMP_METAL_COMPILE_STATS=1`: HLSL->MSL translation is the slow step (~14 ms each, 200 programs = 3.0 s on the render thread in 4 min, 75 steps of 16+ ms, max 100 ms); MSL compile 0.3 ms, PSO 0.35 ms. New disk cache of translated MSL, one folder per build id (LC_UUID). On in the iOS/tvOS app and the Mac .app (Library/Caches); terminal runs only with `MSL_CACHE_DIR=<dir>`; `MSL_CACHE=0` off; `MSL_CACHE_VERIFY=1` checks. Mac: cold 3007 ms, warm 49 ms, slow steps 75 -> 0. Verify: 200 checked, 0 differ. 2.1 MB. `rsx-fp-gamma` skipped: 0x1FEC is 0 on all 8686 traced gameplay draws. |
 | 10 | Surface table | Logs only (Apple): "colour/depth targets in use: N of 64" at 32/48/56, "table full" once. |
-| 11 | Freeze tools | `METAL_GPU_ERRORS` (default on): logs failed command buffers. `FREEZE_DUMP_FILE=<path>` (needs `FREEZE_DUMP=1`; the launch env has it off): write `dump` to get every thread plus its guest call chain, `rd <hexEA> [n]` to read guest words. Checked on the Mac. GCM stall backtrace: not ported yet. |
+| 11 | Freeze tools | `METAL_GPU_ERRORS` (default on): logs failed command buffers. `FREEZE_DUMP_FILE=<path>` (needs `FREEZE_DUMP=1`; the launch env has it off): write `dump` to get every thread plus its guest call chain, `rd <hexEA> [n]` to read guest words. Checked on the Mac. GCM stall backtrace: ported 12-04 as the flip stall watch (Apple, on; `[stallbt]`, see the port notes). Mac test `GCM_STALL_TEST=160` (run 20261204-091408-stalltest): no false report through boot, intro and play; the forced stall gave one full report (walker lock held by the frame clock, FIFO words, frame clock in `sleep`, main thread, 117 threads), then the game ran on. |
 | 12 | Small HLE bugs | Skipped: the game opens one dialog (autosave notice, OK button), which works; the other two functions are not imported. |
-| 13 | Fast SPU thread-locals | Apple. The hot SPU `__thread` values in one block reached through a TSD slot (`spu_hot()`), not `_tlv_get_addr`. `SPU_FAST_TLS=0` off, `SPU_FAST_TLS_PHASE=0\|1` A/B. Mac profile: `_tlv_get_addr` 6.35% -> 2.41% of all samples. Mac A/B too noisy. iPad A/B pending. |
+| 13 | Fast SPU thread-locals | Apple. The hot SPU `__thread` values in one block reached through a TSD slot (`spu_hot()`), not `_tlv_get_addr`. `SPU_FAST_TLS=0` off, `SPU_FAST_TLS_PHASE=0\|1` A/B. Mac profile: `_tlv_get_addr` 6.35% -> 2.41% of all samples. Mac A/B too noisy. iPad in-run A/B (480 s, 15 s phases, 150-450 s): on-off **+1.09 +- 0.13 fps** paired (n=18), ~54 fps, +2.0% (run `20261204-093349-ipad-tlvph`). Kept, committed. |
+
+### NFS "maybe" items (12-04)
+
+Patches: `~/Work/handoff-infamous/nfs-reference/source/tools/patches`.
+
+| Item | Result |
+|---|---|
+| gcm-io-remap | Skipped: inFAMOUS never calls `cellGcmMapMainMemory` (0 calls in gameplay logs). |
+| savedata-stat-end | Skipped: the game's stat callback always returns OK_NEXT. |
+| memory-alloc-log | Not ported: a debug aid; no failed allocation seen. |
+| PpuSpin | Skipped: its spin-loop pattern does not occur in inFAMOUS. |
+| Job fingerprint / staging / batch set, NFS_LOOKUP_HINT, NFS_SPU_POLL | Skipped: inFAMOUS has no SPURS job lookup of that kind. |
+| gcm-inline-width | Skipped: no inline transfers in gameplay; the patch would change Windows. |
+| spu-group-members | Skipped: SPURS threads come from the cellSpurs HLE with indices 0..n-1. |
+| lwcond-guest-timeout | Skipped: `PS3_TELEM=1`, 240 s gameplay: 0 guest-timeout wakes (run `20261204-084603-telem`). Also changes Windows. |
+| metal-stencil-view | Done (0c7d7cb): the stencil view of a depth object is made once and kept (`PS3RECOMP_METAL_SV_CACHE=0` = a new one at each resolve). |
+| metal-surface-views | Done (8abd773). Mac gameplay: every texture view the game asks for is an identity crossbar. Old path: ~3,800 views made per 300 frames (run `20261204-090900-viewold`). New: 0 made, the surface is bound as is. Swizzled views now ride with the pooled texture. Metal validation clean. `PS3RECOMP_METAL_VIEW_POOL=0` = old path, `PS3RECOMP_METAL_VIEW_STATS=1` logs `[view]`. |
+| perf overlay | Done (70ff32a): on-screen stats, Off / FPS / Full (in-game menu, Settings page, `PERF_STATS=0/1/2`). |
+| spurs-guard-kick | Skipped: no SPURS job chains in inFAMOUS, only `AddWorkload`. |
+| ppu-stack-guard | Skipped: fixes an NFS-only crash. |
+| audio-receiver-qos / wait, spu-thread-qos | Need an iPad A/B (iPad not reachable yet). |
+| Mobile 4 ms pump | Already here: `IOS_PUMP_MS=4`. |
+| RecompSaves | Not ported: inFAMOUS saves through cellSaveData already. |
+| gcm-stall-backtrace | Done: flip stall watch, see row 11. |
+| Resume at start (from HANDOFF) | iOS/tvOS save-state build: at start, when Documents/auto.ss is usable (same build), the app asks "Resume where you left off?" (Resume / New start; gamepad ✕ / ○). `SS_RESUME=1` resumes, `SS_RESUME=0` never asks (default in the run tools), `SS_RESUME_AUTO=<secs>:<0\|1>` answers by itself (test). No background save before the game has started. Device test pending. |
+
 
 ---
 
