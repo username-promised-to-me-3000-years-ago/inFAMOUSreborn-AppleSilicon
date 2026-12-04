@@ -3347,6 +3347,30 @@ static int s_pm_on = -2, s_pm_phase = -1, s_pm_verify, s_pm_valid;
 static u32 s_pm_fmt[16], s_pm_def[64], s_pm_div;
 static rsx_vertex_fetch_plan s_pm_plan;
 static u64 s_pm_hits, s_pm_draws, s_pm_checked, s_pm_differ;
+/* PLAN_LIGHT: a hit does not copy the whole 1.2 KB plan back when
+ * dc.fetch_plan still is s_pm_plan except for the fields a hit sets anyway
+ * (layout, base offset, attribute offsets/locations) and the element ranges
+ * the last draw's rsx_vertex_fetch_plan_prepare wrote (stable_*, for the
+ * attributes of its layout): those are put back from s_pm_plan. Clean = the
+ * last plan came from this memo with no inline or immediate vertices (those
+ * write other fields). PLAN_LIGHT=0 copies the whole plan again;
+ * PLAN_LIGHT_PHASE=0|1 (A/B test). PS3RECOMP_ENGINE_PLAN_VERIFY=1 checks
+ * either way. */
+static int s_pm_clean, s_pl_cfg = -1, s_pl_phase = -1;
+static u64 s_pl_light;
+static int eng_plan_light_on(void)
+{
+    if (__builtin_expect(s_pl_cfg < 0, 0)) {
+        const char* e = getenv("PLAN_LIGHT");
+        const char* p = getenv("PLAN_LIGHT_PHASE");
+        s_pl_cfg = !(e && *e == '0');
+        if (p && (*p == '0' || *p == '1')) { s_pl_phase = *p - '0'; s_pl_cfg = 1; }
+        fprintf(stderr, "[rsx engine] fetch plan memo hits without a full copy (PLAN_LIGHT): %s%s\n",
+                s_pl_cfg ? "on" : "off",
+                s_pl_phase >= 0 ? (s_pl_phase ? ", odd A/B phases" : ", even A/B phases") : "");
+    }
+    return s_pl_cfg && (s_pl_phase < 0 || (g_ab_phase & 1) == s_pl_phase);
+}
 
 static int eng_plan_memo_on(void)
 {
@@ -3374,7 +3398,19 @@ static void eng_plan_memo_init(const rsx_vertex_layout_plan* layout)
         !memcmp(&r[0x1740 >> 2], s_pm_fmt, sizeof s_pm_fmt) &&
         !memcmp(&r[0x1C00 >> 2], s_pm_def, sizeof s_pm_def)) {
         s_pm_hits++;
-        memcpy(&dc.fetch_plan, &s_pm_plan, sizeof s_pm_plan);
+        if (s_pm_clean && eng_plan_light_on()) {
+            const rsx_vertex_layout_plan* const pl = &dc.fetch_plan.layout;   /* last draw's */
+            for (u32 sl = 0; sl < pl->count; sl++) {
+                const u32 a = pl->attrs[sl];
+                if (a >= RSX_DSP_NUM_VERTEX_ATTR) continue;
+                dc.fetch_plan.attr[a].stable_base  = s_pm_plan.attr[a].stable_base;
+                dc.fetch_plan.attr[a].stable_first = s_pm_plan.attr[a].stable_first;
+                dc.fetch_plan.attr[a].stable_last  = s_pm_plan.attr[a].stable_last;
+            }
+            s_pl_light++;
+        } else {
+            memcpy(&dc.fetch_plan, &s_pm_plan, sizeof s_pm_plan);
+        }
         dc.fetch_plan.layout = *layout;
         dc.fetch_plan.base_offset = r[0x1738 >> 2];
         for (u32 a = 0; a < RSX_DSP_NUM_VERTEX_ATTR; a++) {
@@ -3390,9 +3426,10 @@ static void eng_plan_memo_init(const rsx_vertex_layout_plan* layout)
                 fprintf(stderr, "[rsx engine] PLAN_VERIFY: cached fetch plan differs\n");
             if ((s_pm_checked & 0xFFFFu) == 0)
                 fprintf(stderr, "[rsx engine] PLAN_VERIFY: %llu hits checked, %llu differ"
-                                " (%llu of %llu draws hit)\n",
+                                " (%llu of %llu draws hit, %llu light)\n",
                         (unsigned long long)s_pm_checked, (unsigned long long)s_pm_differ,
-                        (unsigned long long)s_pm_hits, (unsigned long long)s_pm_draws);
+                        (unsigned long long)s_pm_hits, (unsigned long long)s_pm_draws,
+                        (unsigned long long)s_pl_light);
         }
         return;
     }
@@ -3409,13 +3446,19 @@ static void dc_plan_init(const rsx_vertex_layout_plan* layout)
 {
     dc.layout = *layout;
 #if defined(__APPLE__)
-    if (eng_plan_memo_on())
+    int memo = 0;
+    if (eng_plan_memo_on()) {
         eng_plan_memo_init(layout);
-    else
+        memo = 1;
+    } else
 #endif
     rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
     rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, dc.inl, dc.inl_bytes);
     rsx_vertex_fetch_plan_set_immediate(&dc.fetch_plan, dc.imm, dc.imm_count);
+#if defined(__APPLE__)
+    /* set_inline wrote NULL/0 over NULL/0; set_immediate wrote nothing */
+    s_pm_clean = memo && !(dc.inl && dc.inl_bytes) && !(dc.imm && dc.imm_count);
+#endif
 }
 
 static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
@@ -5510,6 +5553,9 @@ void rsx_draw_engine_shutdown(void)
     free(dc.refs); free(dc.cuts); free(dc.verts);
     rsx_vertex_remap_destroy(&dc.ref_remap);
     memset(&dc, 0, sizeof dc);
+#if defined(__APPLE__)
+    s_pm_clean = 0;
+#endif
     free(g.tex_staging); free(g.vp_cb); free(g.fp_cb); free(g.indices);
     const rsx_draw_backend* be = g.be;
     memset(&g, 0, sizeof g);
