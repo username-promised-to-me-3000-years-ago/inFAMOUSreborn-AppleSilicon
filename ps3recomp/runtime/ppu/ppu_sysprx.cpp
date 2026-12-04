@@ -72,10 +72,10 @@ static void sys_time_get_system_time(ppu_context* ctx)
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     ctx->gpr[3] = (uint64_t)((now.QuadPart - s_base.QuadPart) * 1000000ull / (uint64_t)s_freq.QuadPart);
 #else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
 #if defined(__APPLE__)
-    ctx->gpr[3] = ((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + (uint64_t)g_ss_clock_off_ns) / 1000ull;
+    ctx->gpr[3] = (ps3_host_mono_ns() + (uint64_t)g_ss_clock_off_ns) / 1000ull;
 #else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     ctx->gpr[3] = (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 #endif
 #endif

@@ -14,6 +14,7 @@
  */
 #include "../../libs/video/rsx_getenv_cache.h"   /* cached getenv(): SPU hot paths called getenv per PM run (2026-10-04) */
 #include "spu_lockstep.h"
+#include "../platform/host_clock.h"   /* ps3_host_mono_ts (POSIX) */
 #include "spu_context.h"
 
 #include <stdio.h>
@@ -55,7 +56,7 @@ static pthread_cond_t  s_ls_cv   = PTHREAD_COND_INITIALIZER;
 #  define LS_BROADCAST()  pthread_cond_broadcast(&s_ls_cv)
 static uint64_t ls_now_ns(void)
 {
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts; ps3_host_mono_ts(&ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 #endif

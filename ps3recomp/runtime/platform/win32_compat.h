@@ -67,6 +67,7 @@
 #include <wchar.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include "host_clock.h"   /* ps3_host_mono_ns: the one monotonic clock (fast on Apple) */
 
 #ifdef __cplusplus
 extern "C" {
@@ -687,9 +688,7 @@ static inline BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn,
  * -----------------------------------------------------------------------*/
 static inline unsigned long long ps3__mono_ns(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+    return ps3_host_mono_ns();   /* CLOCK_MONOTONIC; Apple: CLOCK_MONOTONIC_RAW (host_clock.h) */
 }
 static inline ULONGLONG GetTickCount64(void) { return ps3__mono_ns() / 1000000ull; }
 static inline DWORD     GetTickCount(void)   { return (DWORD)(ps3__mono_ns() / 1000000ull); }

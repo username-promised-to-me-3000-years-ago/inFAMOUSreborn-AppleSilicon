@@ -5,10 +5,11 @@
 #include "sys_timer.h"
 #include "sys_event.h"
 #include "../memory/vm.h"
+#include "../platform/host_clock.h"   /* ps3_host_mono_ns (POSIX) */
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #if defined(__APPLE__)
 #include <unistd.h>
-/* Save states (Apple): the guest clocks are host CLOCK_MONOTONIC + this offset, so
+/* Save states (Apple): the guest clocks are ps3_host_mono_ns() + this offset, so
  * after a load the guest clock goes on from the save. 0 until a load (same results
  * as before then). Read by ppu_timebase_now, sys_time_get_system_time (ppu_sysprx.cpp),
  * cellGcm's flip and report times and the SPU decrementer (spu_channels.c). */
@@ -74,12 +75,12 @@ uint64_t ppu_timebase_now(void)
     uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
     return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
 #if defined(__APPLE__)
-    const uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + (uint64_t)g_ss_clock_off_ns;
+    const uint64_t ns = ps3_host_mono_ns() + (uint64_t)g_ss_clock_off_ns;
     return (ns / 1000000000ull) * PS3_TIMEBASE_FREQ + (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
 #else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * PS3_TIMEBASE_FREQ +
            (uint64_t)ts.tv_nsec * PS3_TIMEBASE_FREQ / 1000000000ull;
 #endif
@@ -860,9 +861,7 @@ int ss_timer_hold(int on)
 static uint64_t s_ss_clock_guest_ns;   /* the guest clock at the save (blob "clock.guest_ns") */
 static uint64_t ss_clock_host_ns(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return ps3_host_mono_ns();
 }
 /* The save, with every guest thread stopped: note the guest clock. */
 void ss_clock_mark(void)

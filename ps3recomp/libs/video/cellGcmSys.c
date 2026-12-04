@@ -74,11 +74,11 @@ extern volatile int64_t g_ss_clock_off_ns;   /* sys_timer.c: save states, 0 unti
 #endif
 static u64 get_timestamp_ns(void)
 {
+#if defined(__APPLE__)
+    return (u64)ps3_host_mono_ns() + (u64)g_ss_clock_off_ns;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-#if defined(__APPLE__)
-    return (u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec + (u64)g_ss_clock_off_ns;
-#else
     return (u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec;
 #endif
 }
@@ -797,7 +797,7 @@ unsigned long long ps3_ms_now(void)
     return (unsigned long long)GetTickCount64();
 #else
     /* Was 0: every Linux [flip] timestamp read "at 0 ms". */
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts; ps3_host_mono_ts(&ts);
     return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)(ts.tv_nsec / 1000000);
 #endif
 }

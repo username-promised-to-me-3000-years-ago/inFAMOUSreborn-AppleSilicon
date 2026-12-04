@@ -1425,7 +1425,7 @@ static unsigned long long pad_now_ms(void)
     return (unsigned long long)GetTickCount64();
 #else
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ps3_host_mono_ts(&ts);
     return (unsigned long long)ts.tv_sec * 1000ull +
            (unsigned long long)ts.tv_nsec / 1000000ull;
 #endif

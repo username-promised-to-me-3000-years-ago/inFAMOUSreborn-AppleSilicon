@@ -7,6 +7,7 @@
  */
 #include "../../libs/video/rsx_getenv_cache.h"   /* cached getenv(): SPU hot paths called getenv per PM run (2026-10-04) */
 #include "spu_workload.h"
+#include "../platform/host_clock.h"   /* ps3_host_mono_ts (POSIX) */
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
 #include <stdio.h>
@@ -1261,7 +1262,7 @@ static long long tstat_us(void)
     return (long long)(c.QuadPart / f.QuadPart) * 1000000LL
          + (long long)((c.QuadPart % f.QuadPart) * 1000000LL / f.QuadPart);
 #else
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    struct timespec t; ps3_host_mono_ts(&t);
     return (long long)t.tv_sec * 1000000LL + t.tv_nsec / 1000;
 #endif
 }

@@ -15,6 +15,7 @@
 
 #include "../../runtime/memory/vm.h"   /* vm_commit */
 #include "cellAudio.h"
+#include "../../runtime/platform/host_clock.h"   /* ps3_host_mono_ts (POSIX) */
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
 #include <stdio.h>
 #include <string.h>
@@ -1164,7 +1165,7 @@ static uint64_t audio_now_ns(void)
     QueryPerformanceCounter(&c);
     return (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
 #else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts; ps3_host_mono_ts(&ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 #endif
 }
@@ -1663,7 +1664,7 @@ s32 cellAudioInit(void)
       s_audio_start_us = (u64)(c.QuadPart / f.QuadPart) * 1000000ULL +
           (u64)(c.QuadPart % f.QuadPart) * 1000000ULL / (u64)f.QuadPart; }
 #else
-    { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    { struct timespec ts; ps3_host_mono_ts(&ts);
       s_audio_start_us = (u64)ts.tv_sec * 1000000ULL + (u64)ts.tv_nsec / 1000ULL; }
 #endif
     if (audio_start_mix_thread() < 0) {

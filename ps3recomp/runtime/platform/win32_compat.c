@@ -115,7 +115,7 @@ typedef struct ps3_obj {
 #endif
 
     /* waitable timer */
-    unsigned long long due_ns;         /* CLOCK_MONOTONIC */
+    unsigned long long due_ns;         /* ps3_host_mono_ns() */
     unsigned long long period_ns;
     int            timer_set;
 
@@ -176,9 +176,7 @@ static void obj_changed_locked(ps3_obj* o)
 
 static unsigned long long mono_ns(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+    return ps3_host_mono_ns();   /* host_clock.h: the same clock as the QPC shim */
 }
 
 /* Now, in FILETIME units: 100 ns since 1601, which is what GetThreadTimes

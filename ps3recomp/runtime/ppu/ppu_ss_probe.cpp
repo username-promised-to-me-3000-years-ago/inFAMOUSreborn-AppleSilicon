@@ -26,6 +26,7 @@
 #if defined(__APPLE__)
 
 #include "ppu_recomp.h"   /* ppu_context, vm_base */
+#include "../platform/host_clock.h"   /* ps3_host_mono_ts */
 #if defined(PORT_SAVE_STATES)
 #include "ppu_ss_resume.h"   /* phase 1: exact chains from the site tables */
 #include "ppu_ss_file.h"     /* save file writer */
@@ -86,7 +87,7 @@ static void ss_re_point(ppu_context* ctx, ss_slot* s, unsigned t, int where);
 static double ss_now(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ps3_host_mono_ts(&ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 

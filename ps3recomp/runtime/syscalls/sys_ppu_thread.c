@@ -1412,7 +1412,7 @@ static uint64_t fz_now_ms(void)
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
     return (uint64_t)(q.QuadPart / s_f) * 1000u + (uint64_t)((q.QuadPart % s_f) * 1000 / s_f);
 #else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts; ps3_host_mono_ts(&ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 #endif
 }
@@ -1615,7 +1615,7 @@ static uint64_t fz_now_us(void)
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
     return (uint64_t)(q.QuadPart / s_f) * 1000000u + (uint64_t)((q.QuadPart % s_f) * 1000000 / s_f);
 #else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts; ps3_host_mono_ts(&ts);
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 #endif
 }

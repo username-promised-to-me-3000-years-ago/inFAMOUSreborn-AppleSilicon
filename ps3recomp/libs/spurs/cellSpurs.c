@@ -562,7 +562,7 @@ static int v97_ab_off(void)
 #ifndef _WIN32
     static int s_tog = -1;
     if (s_tog < 0) { const char* e = getenv("V97_AB_TOGGLE_SEC"); s_tog = e ? atoi(e) : 0; if (s_tog < 0) s_tog = 0; }
-    if (s_tog) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int)((ts.tv_sec / s_tog) & 1); }
+    if (s_tog) { struct timespec ts; ps3_host_mono_ts(&ts); return (int)((ts.tv_sec / s_tog) & 1); }
 #endif
     return g_ab_mask == 1;
 }

@@ -11,6 +11,7 @@
  * probe, and every YZ_PERF_PROFILE block.
  */
 #include "rsx_draw_engine.h"
+#include "../../runtime/platform/host_clock.h"   /* ps3_host_mono_ts (POSIX; empty on Windows) */
 
 #include "rsx_fp_decompiler.h"
 #include "rsx_primitives.h"
@@ -634,12 +635,12 @@ static void eng_rscale_script(void)
         s_sc = getenv("RENDER_SCALE_SCRIPT");
         if (s_sc && !*s_sc) s_sc = NULL;
         struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
+        ps3_host_mono_ts(&ts);
         s_t0 = ts.tv_sec + ts.tv_nsec * 1e-9;
     }
     if (!s_sc) return;
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ps3_host_mono_ts(&ts);
     const double now = ts.tv_sec + ts.tv_nsec * 1e-9 - s_t0;
     char* end;
     const double at = strtod(s_sc, &end);
@@ -4381,7 +4382,7 @@ static void eng_trace_tick(u32 frame)
     if (eng_trace_at() >= 0 || s_trace_at_sec < 0.0) return;
     static double t0 = -1.0;
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ps3_host_mono_ts(&ts);
     const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
     if (t0 < 0.0) t0 = now;
     if (now - t0 >= s_trace_at_sec) {

@@ -1,4 +1,5 @@
 #include "ps3emu/yz_frontier_trace.h"
+#include "../platform/host_clock.h"   /* ps3_host_mono_ts (POSIX) */
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -108,7 +109,7 @@ static _Atomic int s_dumped;
 static uint64_t yz_frontier_now(void)
 {
     struct timespec value;
-    clock_gettime(CLOCK_MONOTONIC, &value);
+    ps3_host_mono_ts(&value);
     return (uint64_t)value.tv_sec * 1000000000ull + (uint64_t)value.tv_nsec;
 }
 

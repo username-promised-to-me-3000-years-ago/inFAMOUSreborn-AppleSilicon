@@ -36,6 +36,7 @@
 
 #include "ppu_context.h"     /* same layout as the lift's ppu_recomp.h (which the sys headers clash with) */
 #include "ppu_ss_resume.h"
+#include "../platform/host_clock.h"   /* ps3_host_mono_ts */
 #include "ppu_ss_file.h"
 #include "vm.h"
 #include "sys_ppu_thread.h"
@@ -149,7 +150,7 @@ static double s_t0;
 static double ss_lnow(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ps3_host_mono_ts(&ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 

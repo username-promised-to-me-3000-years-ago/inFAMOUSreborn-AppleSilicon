@@ -66,6 +66,7 @@
 
 #include "rsx_commands.h"
 #include "rsx_metal_backend.h"
+#include "../../runtime/platform/host_clock.h"   /* ps3_host_mono_ts */
 #include "rsx_vertex_fetch.h"
 #include "rsx_primitives.h"
 #include "rsx_vp_decompiler.h"
@@ -3611,7 +3612,7 @@ static unsigned s_cst_n[3];
 static double cst_now_ms(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ps3_host_mono_ts(&ts);
     return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
 }
 static int cst_on(void)
@@ -4864,7 +4865,7 @@ static int eng_pass_dump_begin(u32 count)
     if (s_pd_left <= 0) return 0;
     static double t0;
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ps3_host_mono_ts(&ts);
     const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
     if (t0 == 0.0) t0 = now;
     if (now - t0 < s_pd_at) return 0;

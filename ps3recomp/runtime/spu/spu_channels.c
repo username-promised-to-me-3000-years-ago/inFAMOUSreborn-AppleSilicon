@@ -15,6 +15,7 @@
 #define SPU_CHANNELS_IMPL 1   /* v182b: no inline spu_wrch macro in its own TU (spu_context.h) */
 #include "../../libs/video/rsx_getenv_cache.h"   /* cached getenv(): SPU hot paths called getenv per PM run (2026-10-04) */
 #include "spu_dma.h"
+#include "../platform/host_clock.h"   /* ps3_host_mono_ns (POSIX) */
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
 #include "spu_lockstep.h"
@@ -78,12 +79,12 @@ static uint64_t spu_host_ns(void)
            / (uint64_t)s_freq.QuadPart;
 #endif
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
 #if defined(__APPLE__)
     { extern volatile int64_t g_ss_clock_off_ns;   /* sys_timer.c: save states (dec_base_ns is saved) */
-      return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + (uint64_t)g_ss_clock_off_ns; }
+      return ps3_host_mono_ns() + (uint64_t)g_ss_clock_off_ns; }
 #else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 #endif
 #endif
@@ -4393,7 +4394,7 @@ double spu_miss_now_ms(void)
     LARGE_INTEGER n; QueryPerformanceCounter(&n);
     return (double)n.QuadPart * 1000.0 / (double)f.QuadPart;
 #else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts; ps3_host_mono_ts(&ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 #endif
 }
