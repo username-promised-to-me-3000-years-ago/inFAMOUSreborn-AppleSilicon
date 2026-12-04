@@ -102,13 +102,17 @@ static int ss_env_int(const char* n, int d)
 static double ss_env_f(const char* n) { const char* e = getenv(n); return e ? atof(e) : 0.0; }
 static int ss_env_set(const char* n) { const char* e = getenv(n); return e && *e; }
 
-/* iOS / iPadOS, PORT_SAVE_STATES builds only (SS_MENU=0 turns it off): the hooks are on
- * from the start so the in-game menu can save (port_ss_save_async) and the app can save
- * on its way to the background. A load only works at process start, so "load" leaves a
- * marker file in Documents (port_ss_load_next) and the app closes; the next start reads
- * the marker once (it is deleted first: a load that crashes does not come back) and loads
- * that save as if SS_LOAD named it. Other builds: no change. */
-#if defined(PORT_SAVE_STATES) && (TARGET_OS_IOS || TARGET_OS_TV)   /* tvOS: same menu saves */
+/* Apple, PORT_SAVE_STATES builds (SS_MENU=0 turns it off): the hooks are on from the start
+ * so the menu can save (port_ss_save_async) and the app can save on its way to the
+ * background (iOS) or out (macOS Quit). The saves live in one folder (ss_menu_dir): iOS and
+ * tvOS $HOME/Documents; macOS SS_DIR (the .app sets <data folder>/saves; a terminal run has
+ * no menu saves unless SS_DIR is given). A load only works at process start, so "load"
+ * leaves a marker file in that folder (port_ss_load_next) and the app closes (iOS) or starts
+ * again (macOS); the next start reads the marker once (it is deleted first: a load that
+ * crashes does not come back) and loads that save as if SS_LOAD named it. The macOS .app
+ * sets SS_DIR after static init, so it reads the marker with port_ss_boot_late. Other
+ * builds: no change. */
+#if defined(PORT_SAVE_STATES)
 #define SS_MENU_BUILD 1
 #else
 #define SS_MENU_BUILD 0
@@ -116,28 +120,47 @@ static int ss_env_set(const char* n) { const char* e = getenv(n); return e && *e
 #define SS_NEXT_MARK "ss_load_next"
 static int s_ss_menu;               /* 1: menu saves on */
 static char s_ss_marked[256];       /* save named by the marker at this start, for the log */
+
+/* The folder of the menu saves. 0: none (macOS without SS_DIR). */
+static int ss_menu_dir(char* out, size_t n)
+{
+#if TARGET_OS_IOS || TARGET_OS_TV
+    const char* home = getenv("HOME");
+    if (!home || !*home) return 0;
+    snprintf(out, n, "%s/Documents", home);
+#else
+    const char* d = getenv("SS_DIR");
+    if (!d || !*d) return 0;
+    snprintf(out, n, "%s", d);
+#endif
+    return 1;
+}
+
+/* Reads and deletes the load marker. 1: it named a save, its path is in p. */
+static int ss_marker_take(char* p, size_t n)
+{
+    char dir[900], mk[1024], name[256] = { 0 };
+    if (!ss_menu_dir(dir, sizeof dir)) return 0;
+    snprintf(mk, sizeof mk, "%s/" SS_NEXT_MARK, dir);
+    FILE* f = fopen(mk, "r");
+    if (!f) return 0;
+    if (fgets(name, sizeof name, f)) name[strcspn(name, "\r\n")] = 0;
+    fclose(f);
+    unlink(mk);
+    if (!name[0] || strchr(name, '/')) return 0;
+    snprintf(p, n, "%s/%s", dir, name);
+    snprintf(s_ss_marked, sizeof s_ss_marked, "%s", name);
+    return 1;
+}
+
 static int ss_menu_boot(void)
 {
 #if SS_MENU_BUILD
     const char* e = getenv("SS_MENU");
     if (e && *e == '0') return 0;
     s_ss_menu = 1;
-    const char* home = getenv("HOME");
-    if (home && *home && !ss_env_set("SS_LOAD")) {
-        char mk[1024], name[256] = { 0 };
-        snprintf(mk, sizeof mk, "%s/Documents/" SS_NEXT_MARK, home);
-        if (FILE* f = fopen(mk, "r")) {
-            if (fgets(name, sizeof name, f)) name[strcspn(name, "\r\n")] = 0;
-            fclose(f);
-            unlink(mk);
-            if (name[0] && !strchr(name, '/')) {
-                char p[1024];
-                snprintf(p, sizeof p, "%s/Documents/%s", home, name);
-                setenv("SS_LOAD", p, 1);
-                snprintf(s_ss_marked, sizeof s_ss_marked, "%s", name);
-            }
-        }
-    }
+    char p[1024];
+    if (!ss_env_set("SS_LOAD") && ss_marker_take(p, sizeof p)) setenv("SS_LOAD", p, 1);
     return 1;
 #else
     return 0;
@@ -875,7 +898,17 @@ static void* ss_async_thread(void* p)
 #endif
 
 /* Shell interface (all Apple builds; 0 = not a save-state build, or SS_MENU=0). */
-extern "C" int port_ss_available(void) { return s_ss_menu; }
+extern "C" int port_ss_available(void)
+{
+    char d[1024];
+    return s_ss_menu && ss_menu_dir(d, sizeof d);
+}
+
+/* The folder of the menu saves (save.ss, auto.ss, the load marker). 0: none. */
+extern "C" int port_ss_dir(char* out, size_t n)
+{
+    return s_ss_menu && ss_menu_dir(out, n);
+}
 
 /* Starts a save; done(ok, user) runs on the save thread when it ends. Returns 0 when it
  * did not start (no save states, a save already running). */
@@ -909,17 +942,73 @@ extern "C" int port_ss_save_busy(void)
 #endif
 }
 
-/* Leaves the marker that makes the next start load Documents/<name>. Returns 1 if written. */
+/* Leaves the marker that makes the next start load <save folder>/<name>. Returns 1 if written. */
 extern "C" int port_ss_load_next(const char* name)
 {
-    const char* home = getenv("HOME");
-    if (!s_ss_menu || !home || !name || !*name || strchr(name, '/')) return 0;
+    char dir[900];
+    if (!s_ss_menu || !name || !*name || strchr(name, '/') || !ss_menu_dir(dir, sizeof dir)) return 0;
     char mk[1024];
-    snprintf(mk, sizeof mk, "%s/Documents/" SS_NEXT_MARK, home);
+    snprintf(mk, sizeof mk, "%s/" SS_NEXT_MARK, dir);
     FILE* f = fopen(mk, "w");
     if (!f) return 0;
     const int ok = fprintf(f, "%s\n", name) > 0;
     return (fclose(f) == 0) && ok;
+}
+
+/* "Resume" at start (menu-save builds; ios_shell.mm asks before the game thread starts).
+ * Offered when <save folder>/auto.ss (the background or Quit save) is whole and made by this build,
+ * and no other load is asked for (SS_LOAD, the menu's marker). SS_RESUME=0: never offer.
+ * port_ss_resume_take(1) arms the load as if SS_LOAD named auto.ss; it must run before
+ * the first PPU thread starts. */
+static char s_resume_path[1024];
+static int s_resume_ok = -1, s_resume_taken;
+extern "C" int port_ss_resume_offer(void)
+{
+#if SS_MENU_BUILD
+    if (s_resume_ok >= 0) return s_resume_ok;
+    s_resume_ok = 0;
+    char dir[900];
+    const char* e = getenv("SS_RESUME");
+    if (!s_ss_menu || s_load || (e && *e == '0') || !ss_menu_dir(dir, sizeof dir)) return 0;
+    snprintf(s_resume_path, sizeof s_resume_path, "%s/auto.ss", dir);
+    if (access(s_resume_path, R_OK) != 0) return 0;
+    ss_in* in = ss_file_in_new();
+    s_resume_ok = in && ss_file_in_map(in, s_resume_path);
+    if (!s_resume_ok) fprintf(stderr, "[ss] resume: auto.ss not offered (%s)\n", ss_file_why(in));
+    ss_file_in_free(in);
+    return s_resume_ok;
+#else
+    return 0;
+#endif
+}
+extern "C" int port_ss_resume_take(int yes)
+{
+#if SS_MENU_BUILD
+    if (port_ss_resume_offer() != 1 || s_resume_taken) return 0;
+    s_resume_taken = 1;
+    fprintf(stderr, "[ss] resume: %s\n", yes ? "loading auto.ss" : "new start");
+    if (!yes) return 0;
+    setenv("SS_LOAD", s_resume_path, 1);
+    s_load = 1;
+    g_ss_run_hook = ss_run;
+    return 1;
+#else
+    (void)yes;
+    return 0;
+#endif
+}
+
+/* macOS .app: once it has set SS_DIR, before the game thread starts. Reads the load marker,
+ * as ss_menu_boot does at static init when the folder is known then. */
+extern "C" void port_ss_boot_late(void)
+{
+#if SS_MENU_BUILD
+    char p[1024];
+    if (!s_ss_menu || s_load || ss_env_set("SS_LOAD") || !ss_marker_take(p, sizeof p)) return;
+    setenv("SS_LOAD", p, 1);
+    s_load = 1;
+    g_ss_run_hook = ss_run;
+#endif
 }
 
 /* --- save size estimate ---------------------------------------------------- */

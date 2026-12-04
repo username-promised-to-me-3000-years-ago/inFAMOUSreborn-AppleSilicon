@@ -610,8 +610,10 @@ static void menu_script_start(void)
 
 /* The desktop build runs the guest on the process main thread (8 MB
  * on macOS, more on Windows); iOS gives other threads 512 KB. */
+static int s_game_started;   /* main thread: the game thread was started (no background save before) */
 static void start_game_thread(void)
 {
+    s_game_started = 1;
     if (s_uiwin) port_game_menu_attach((__bridge void*)s_uiwin);   /* the in-game menu from now on */
     menu_script_start();
     pthread_attr_t attr;
@@ -624,6 +626,82 @@ static void start_game_thread(void)
         exit(1);
     }
     pthread_attr_destroy(&attr);
+}
+
+/* Save-state builds (ppu_ss_probe.cpp): when the last background save (auto.ss) fits this
+ * build, ask "Resume" first; the game starts once it is answered. A tap answers, or a
+ * gamepad: Cross resumes, Circle starts new. "New start" keeps auto.ss (the in-game menu
+ * still offers it) until the next background save. SS_RESUME=0 never asks, SS_RESUME=1
+ * (test) resumes without asking, SS_RESUME_AUTO=<secs>:<0|1> (test) asks, then answers
+ * after that many seconds. */
+extern "C" int port_ss_resume_offer(void);
+extern "C" int port_ss_resume_take(int yes);
+static UIAlertController* s_resume_alert;
+static void resume_answer(int yes, int dismiss)
+{
+    UIAlertController* a = s_resume_alert;
+    if (!a) return;
+    s_resume_alert = nil;
+    port_ss_resume_take(yes);
+    if (dismiss) [a.presentingViewController dismissViewControllerAnimated:YES completion:nil];
+    start_game_thread();
+}
+static int resume_gamepad_event(const SDL_Event* e)
+{
+    if (!s_resume_alert) return 0;
+    if (e->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+        if (e->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) resume_answer(1, 1);
+        else if (e->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) resume_answer(0, 1);
+    }
+    return 1;
+}
+static void start_game_or_ask(void)
+{
+    const char* e = getenv("SS_RESUME");
+    if (!port_ss_resume_offer() || !s_uiwin || !s_uiwin.rootViewController) {
+        start_game_thread();
+        return;
+    }
+    if (e && *e == '1') {
+        port_ss_resume_take(1);
+        start_game_thread();
+        return;
+    }
+    NSString* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSDate* when = [NSFileManager.defaultManager attributesOfItemAtPath:[docs stringByAppendingPathComponent:@"auto.ss"]
+                                                                 error:nil].fileModificationDate;
+    NSString* msg = @"";
+    if (when) {
+        NSDateFormatter* f = [[NSDateFormatter alloc] init];
+        f.dateStyle = NSDateFormatterMediumStyle;
+        f.timeStyle = NSDateFormatterShortStyle;
+        f.doesRelativeDateFormatting = YES;
+        msg = [NSString stringWithFormat:@"Saved %@.", [f stringFromDate:when]];
+    }
+    int pads = 0;
+    SDL_free(SDL_GetGamepads(&pads));
+    if (pads > 0) msg = [msg stringByAppendingString:@"\nGamepad: \u2715 Resume, \u25CB New start"];
+    UIAlertController* a = [UIAlertController alertControllerWithTitle:@"Resume where you left off?"
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertAction* yes = [UIAlertAction actionWithTitle:@"Resume" style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction*) { resume_answer(1, 0); }];
+    [a addAction:[UIAlertAction actionWithTitle:@"New start" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction*) { resume_answer(0, 0); }]];
+    [a addAction:yes];
+    a.preferredAction = yes;
+    s_resume_alert = a;
+    fprintf(stderr, "[ios] asking: resume auto.ss?\n");
+    [s_uiwin.rootViewController presentViewController:a animated:YES completion:nil];
+    if (const char* t = getenv("SS_RESUME_AUTO"); t && *t) {
+        const double secs = atof(t);
+        const char* c = strchr(t, ':');
+        const int ans = c ? atoi(c + 1) : 1;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            fprintf(stderr, "[ios] resume test: answering %s\n", ans ? "Resume" : "New start");
+            resume_answer(ans, 1);
+        });
+    }
 }
 
 /* What iOS counts against the app's memory limit (Xcode's memory gauge). */
@@ -659,6 +737,11 @@ static void ss_autosave(void)
 {
     const char* e = getenv("SS_AUTOSAVE");
     if (!port_ss_available() || (e && *e == '0') || s_ss_bg != UIBackgroundTaskInvalid) return;
+    /* not started yet (the Resume question, the import screen): a save would write over auto.ss */
+    if (!s_game_started) {
+        fprintf(stderr, "[ios] background: no save (the game has not started)\n");
+        return;
+    }
     /* the menu's Restart now asks for notifications, and that alert counts as going to the
      * background: a save then would write over a picked auto.ss */
     if (port_game_menu_restarting()) {
@@ -712,8 +795,11 @@ static bool SDLCALL app_events(void*, SDL_Event* e)
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-        if (NSThread.isMainThread) port_game_menu_gamepad_event(e);
-        else { const SDL_Event c = *e; dispatch_async(dispatch_get_main_queue(), ^{ port_game_menu_gamepad_event(&c); }); }
+        if (NSThread.isMainThread) { if (!resume_gamepad_event(e)) port_game_menu_gamepad_event(e); }
+        else {
+            const SDL_Event c = *e;
+            dispatch_async(dispatch_get_main_queue(), ^{ if (!resume_gamepad_event(&c)) port_game_menu_gamepad_event(&c); });
+        }
         break;
     case SDL_EVENT_GAMEPAD_ADDED:
     case SDL_EVENT_GAMEPAD_REMOVED:
@@ -832,11 +918,13 @@ int main(int argc, char* argv[])
             dispatch_async(dispatch_get_main_queue(), ^{
                 port_ios_import_show(uiwin, dest.c_str(), ^{
                     fprintf(stderr, "[ios] import done: starting the game\n");
-                    start_game_thread();
+                    start_game_or_ask();
                 });
             });
+        } else if (NSThread.isMainThread) {
+            start_game_or_ask();
         } else {
-            start_game_thread();
+            dispatch_async(dispatch_get_main_queue(), ^{ start_game_or_ask(); });
         }
     }
 
