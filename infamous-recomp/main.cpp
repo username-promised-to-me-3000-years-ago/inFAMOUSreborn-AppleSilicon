@@ -222,10 +222,14 @@ static int bg_trim_on(void)
 extern "C" volatile int g_gcm_ss_park;
 extern "C" int ss_gcm_park_wait(void);
 #endif
+#if defined(PORT_IOS)
+extern "C" int (*volatile g_gcm_app_parked)(void);   /* cellGcmSys.c flip stall watch: quiet while parked */
+#endif
 static DWORD WINAPI frame_clock(LPVOID)
 {
 #if defined(PORT_IOS)
     s_rsx_parked.store(0, std::memory_order_release);
+    g_gcm_app_parked = port_app_rsx_parked;
 #endif
 #ifdef _WIN32
     /* The RSX pump releases guest fences and therefore sits on the critical

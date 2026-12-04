@@ -1660,11 +1660,186 @@ static int gcm_dcoal_active(void)
     }
     return on && g_rsx_dcoal_ok && !(g_abx & 0x100000);
 }
+#if defined(__APPLE__)
+/* ---------------------------------------------------------------------------
+ * Flip stall watch (Apple; NFS port gcm-stall-backtrace). GCM_STALL_WATCH=0 off.
+ *
+ * When the guest has asked for no flip for GCM_STALL_MS (default 3000) while
+ * the app runs (not in the background, the in-game menu or a save-state park),
+ * it logs "[stallbt]" lines at 3, 7, 11 and 15 s of the stall (at most 12 per
+ * run): how long ago the frame clock last drained, the walker lock, the FIFO
+ * get/put and the last 16 words walked, the SPURS state, the guest PPU threads
+ * (when FREEZE_DUMP=1), and the host backtrace of the frame clock, the app's
+ * main thread and every thread above 5% CPU (all threads at the first stall of
+ * the run). On iOS the log is Documents/play.err.log, so a freeze the user hits
+ * on the device can be read without Xcode. Name the frames with
+ * atos -o <binary> -l <load address> (logged once). Cost when nothing stalls:
+ * two stores per FIFO drain and a thread that wakes every 500 ms.
+ * -------------------------------------------------------------------------*/
+#include <execinfo.h>
+#include <signal.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <mach/mach_init.h>
+#include <mach/task.h>
+#include <mach/thread_act.h>
+#include <mach/mach_port.h>
+#include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+/* Set by the app shell (infamous-recomp main.cpp, iOS): 1 while the frame clock is parked
+ * (background, in-game menu). NULL: never parked. */
+int (*volatile g_gcm_app_parked)(void) = 0;
+extern volatile int g_gcm_ss_park;                              /* save states, below */
+extern pthread_t pthread_main_thread_np(void);
+extern void (*volatile g_ps3_fz_spurs_dump)(const char* why);  /* sys_ppu_thread.c */
+extern void ps3_freeze_dump_now(const char* why);              /* sys_ppu_thread.c (FREEZE_DUMP=1) */
+static pthread_t s_sw_fc, s_sw_owner;
+static volatile int s_sw_fc_set, s_sw_held;
+static volatile unsigned long long s_sw_beat;
+static unsigned long long s_sw_test_at;   /* GCM_STALL_TEST=<secs> (test): the frame clock holds the walker lock 8 s once */
+static void sw_handler(int sig)
+{
+    (void)sig;
+    void* f[64];
+    const int n = backtrace(f, 64);
+    char hdr[112] = "[stallbt] ---- backtrace of '";
+    size_t k = strlen(hdr);
+    pthread_getname_np(pthread_self(), hdr + k, sizeof hdr - k - 8);
+    strcat(hdr, "' ----\n");
+    write(2, hdr, strlen(hdr));
+    backtrace_symbols_fd(f, n, 2);
+}
+static void sw_bt(pthread_t pt, const char* what)
+{
+    if (what) fprintf(stderr, "[stallbt] %s:\n", what);
+    fflush(stderr);
+    pthread_kill(pt, SIGUSR2);
+    usleep(150000);
+}
+/* all = every thread; else the threads above 5% CPU. */
+static void sw_threads(int all)
+{
+    thread_act_array_t th;
+    mach_msg_type_number_t n;
+    if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) return;
+    const pthread_t self = pthread_self(), ui = pthread_main_thread_np();
+    fprintf(stderr, "[stallbt] %u threads%s:\n", (unsigned)n, all ? " (all)" : ", those above 5% CPU");
+    for (unsigned i = 0; i < n; i++) {
+        thread_basic_info_data_t bi;
+        mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &c) != KERN_SUCCESS) continue;
+        const pthread_t pt = pthread_from_mach_thread_np(th[i]);
+        if (!pt || pthread_equal(pt, self) || pthread_equal(pt, ui) ||
+            (s_sw_fc_set && pthread_equal(pt, s_sw_fc))) continue;
+        const int cpu = bi.cpu_usage * 100 / TH_USAGE_SCALE;
+        if (!all && cpu < 5) continue;
+        char name[64] = "";
+        pthread_getname_np(pt, name, sizeof name);
+        fprintf(stderr, "[stallbt] thread '%s' cpu %d%% run_state %d\n", name, cpu, bi.run_state);
+        sw_bt(pt, NULL);
+    }
+    for (unsigned i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), th[i]);
+    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)th, n * sizeof(thread_act_t));
+}
+static void sw_report(unsigned long long age, u32 flips, int all)
+{
+    static const char* const kWhere[] = { "running", "idle wait", "FIFO drain", "present", "after drain" };
+    const int where = g_fifo_where;
+    const unsigned long long now = ps3_ms_now();
+    const int held = s_sw_held, own_fc = held && s_sw_fc_set && pthread_equal(s_sw_owner, s_sw_fc);
+    fprintf(stderr, "[stallbt] no guest flip for %llu ms (%u flips so far); frame clock: last drain %llu ms ago, now %s; "
+            "walker lock %s%s; flip status %u\n", age, flips, now - s_sw_beat,
+            where >= 0 && where <= 4 ? kWhere[where] : "?", held ? "held" : "free", own_fc ? " by the frame clock" : "",
+            s_flip_status);
+    const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0), ref = vm_read32(GCM_CONTROL_GUEST_ADDR + 8), tri = s_tr_i;
+    fprintf(stderr, "[stallbt] walker get=%08X put=%08X call=%08X ref=%08X, %u words walked; last 16:\n",
+            s_fifo_getoff, put, s_fifo_calloff, ref, tri);
+    for (u32 t = GCM_TRACE_N - 16; t < GCM_TRACE_N; t += 4) {
+        char line[160]; int o = 0;
+        for (u32 j = t; j < t + 4; ++j) {
+            const u32 k = (tri + j) % GCM_TRACE_N;
+            o += snprintf(line + o, sizeof line - o, " %08X:%08X", s_tr_off[k], s_tr_w[k]);
+        }
+        fprintf(stderr, "[stallbt] fifo%s\n", line);
+    }
+    if (g_ps3_fz_spurs_dump) g_ps3_fz_spurs_dump("flip stall");
+    ps3_freeze_dump_now("flip stall");
+    if (s_sw_fc_set) sw_bt(s_sw_fc, "frame clock");
+    if (held && !own_fc) sw_bt(s_sw_owner, "walker lock owner");
+    sw_bt(pthread_main_thread_np(), "app main thread");
+    sw_threads(all);
+    fprintf(stderr, "[stallbt] end\n");
+    fflush(stderr);
+}
+static void* sw_watch(void* arg)
+{
+    (void)arg;
+    pthread_setname_np("gcm stall watch");
+    int stall_ms = 3000;
+    { const char* e = getenv("GCM_STALL_MS"); if (e && atoi(e) >= 500) stall_ms = atoi(e); }
+    const struct mach_header* mh = _dyld_get_image_header(0);
+    fprintf(stderr, "[stallbt] watching guest flips (%d ms; GCM_STALL_WATCH=0 off); load address %p\n",
+            stall_ms, (const void*)mh);
+    u32 last = 0;
+    unsigned long long t_flip = ps3_ms_now();
+    unsigned dumps = 0, total = 0;
+    for (;;) {
+        usleep(500000);
+        const unsigned long long now = ps3_ms_now();
+        const u32 fc = s_flip_request_count;
+        const int parked = (g_gcm_app_parked && g_gcm_app_parked()) ||
+                           __atomic_load_n(&g_gcm_ss_park, __ATOMIC_ACQUIRE);
+        if (fc != last || parked || fc == 0) { last = fc; t_flip = now; dumps = 0; continue; }
+        const unsigned long long age = now - t_flip;
+        if (dumps >= 4 || total >= 12 || age < (unsigned long long)stall_ms + dumps * 4000ull) continue;
+        dumps++;
+        sw_report(age, fc, total++ == 0);
+    }
+    return NULL;
+}
+static void sw_start(void)
+{
+    static int on = -1;
+    if (on >= 0) return;
+    const char* e = getenv("GCM_STALL_WATCH");
+    on = !(e && *e == '0');
+    s_sw_fc = pthread_self();
+    s_sw_fc_set = 1;
+    if (!on) return;
+    { void* f[4]; (void)backtrace(f, 4); }   /* loads the unwinder now, not in the signal handler */
+    { const char* t = getenv("GCM_STALL_TEST"); if (t && atoi(t) > 0) s_sw_test_at = ps3_ms_now() + atoi(t) * 1000ull; }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = sw_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR2, &sa, NULL);
+    pthread_t t;
+    if (pthread_create(&t, NULL, sw_watch, NULL) == 0) pthread_detach(t);
+}
+#define SW_LOCKED()   do { s_sw_owner = pthread_self(); s_sw_held = 1; } while (0)
+#define SW_UNLOCKED() do { s_sw_held = 0; } while (0)
+#else
+#define SW_LOCKED()   ((void)0)
+#define SW_UNLOCKED() ((void)0)
+#endif
+
 void cellGcm_rsx_process_fifo(void)
 {
-    AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+#if defined(__APPLE__)
+    if (__builtin_expect(!s_sw_fc_set, 0)) sw_start();   /* the frame clock: the first caller */
+    s_sw_beat = ps3_ms_now();
+#endif
+    AcquireSRWLockExclusive(&s_gcm_fifo_lock); SW_LOCKED();
+#if defined(__APPLE__)
+    if (__builtin_expect(s_sw_test_at != 0, 0) && s_sw_beat >= s_sw_test_at) {
+        s_sw_test_at = 0;
+        fprintf(stderr, "[stallbt] test: the frame clock holds the walker lock for 8 s\n");
+        sleep(8);
+    }
+#endif
     gcm_rsx_process_fifo_unlocked();
-    ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+    SW_UNLOCKED(); ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
 }
 
 #if defined(__APPLE__)
@@ -4354,14 +4529,14 @@ int ss_gcm_park_wait(void)
 int ss_gcm_hold(int on)
 {
     if (!on) {
-        ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+        SW_UNLOCKED(); ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
         __atomic_store_n(&g_gcm_ss_park, 0, __ATOMIC_RELEASE);
         return 1;
     }
     __atomic_store_n(&g_gcm_ss_park, 1, __ATOMIC_RELEASE);
     int ok = 0;
     for (int i = 0; i < 10000 && !(ok = __atomic_load_n(&s_ss_parked, __ATOMIC_ACQUIRE)); i++) Sleep(1);
-    AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+    AcquireSRWLockExclusive(&s_gcm_fifo_lock); SW_LOCKED();
     s_ss_ctx_ea = s_gcm_context_ea;
     s_ss_user_command = (u32)atomic_load(&s_user_command);
     s_ss_user_pending = (u64)atomic_load(&s_user_pending);
