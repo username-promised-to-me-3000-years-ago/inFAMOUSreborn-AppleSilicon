@@ -3714,6 +3714,7 @@ typedef struct {
     u64 res;
 } gcs_job;
 typedef struct { u32 gen, key, idx; } gcs_tab;
+#define GCS_NO_L1 0xFFFFFFFFu   /* a record of index ranges: no shape entry */
 static gcs_job s_gcs_j[2][GCS_JOBS];     /* by generation parity */
 static gcs_rng s_gcs_jr[2][GCS_RNGS];
 static _Atomic u64 s_gcs_ctr;            /* gen (bits 32..63) | n (16..31) | next (0..15) */
@@ -3724,9 +3725,11 @@ static gcs_rec s_gcs_rec[2][GCS_JOBS];   /* probes, by frame parity */
 static gcs_rng s_gcs_rp[2][GCS_RNGS];
 static u32 s_gcs_rec_n[2], s_gcs_rp_n[2], s_gcs_rec_frame[2] = { ~0u, ~0u };
 static gcs_tab s_gcs_tab[GCS_TAB];
+static u32 s_gcs_jmark[2][GCS_JOBS];     /* by gen parity: frame + 1 when a probe of this job was recorded */
+static int s_gcs_rd_cfg = -1, s_gcs_rd_phase = -1;
 static u32 s_gcs_kick_epoch, s_gcs_kick_frame, s_gcs_gen;
 static u32* s_gcs_chg;                   /* per l1 entry: frame + 1 of its last vertex change */
-static struct { u64 kicks, jobs, take, self, busy, stale, miss, skip_in, checked, differ; } s_gcs_st;
+static struct { u64 kicks, jobs, take, self, busy, stale, miss, skip_in, checked, differ, rec, rskip; } s_gcs_st;
 
 static u64 eng_gcs_hash(const gcs_rng* r, u32 n)
 {
@@ -3844,7 +3847,7 @@ static void eng_gcs_kick(void)
         const u32 done = s_gcs_rec_frame[cp] == g.frames ? s_gcs_rec_n[cp] : 0u;
         for (u32 k = done; k < s_gcs_rec_n[pp] && n < GCS_JOBS; k++) {
             const gcs_rec* const rc = &s_gcs_rec[pp][k];
-            const u32 c = s_gcs_chg[rc->l1];
+            const u32 c = rc->l1 == GCS_NO_L1 ? 0u : s_gcs_chg[rc->l1];
             if (c && g.frames + 1u - c < 16u) continue;
             const gcs_rng* const r = &s_gcs_rp[pp][rc->r0];
             const u32 key = eng_gcs_key(r, rc->nr);
@@ -3855,6 +3858,7 @@ static void eng_gcs_kick(void)
             memcpy(&jr[nr], r, rc->nr * sizeof *r);
             gcs_job* const j = &a[n];
             j->r0 = nr; j->nr = rc->nr;
+            s_gcs_jmark[par][n] = 0;
             atomic_store_explicit(&j->state, 0u, memory_order_relaxed);
             s_gcs_tab[t].gen = gen; s_gcs_tab[t].key = key; s_gcs_tab[t].idx = n;
             nr += rc->nr; n++;
@@ -3872,9 +3876,10 @@ static void eng_gcs_kick(void)
 
 /* 1 = *out is a value computed for exactly these ranges in this epoch.
  * 0 = compute inline; *mine is then the job to complete, if any. */
-static int eng_gcs_take(const gcs_rng* r, u32 n, u64* out, gcs_job** mine)
+static int eng_gcs_take(const gcs_rng* r, u32 n, u64* out, gcs_job** mine, u32* jidx)
 {
     *mine = NULL;
+    *jidx = ~0u;
     if (atomic_load_explicit(&s_tcs_epoch, memory_order_relaxed) != s_gcs_kick_epoch ||
         g.frames != s_gcs_kick_frame) {   /* new data or a new frame: new jobs */
         eng_gcs_kick(); s_gcs_st.stale++;
@@ -3884,6 +3889,7 @@ static int eng_gcs_take(const gcs_rng* r, u32 n, u64* out, gcs_job** mine)
     int found;
     const u32 t = eng_gcs_slot(s_gcs_gen, r, n, eng_gcs_key(r, n), &found);
     if (!found) { s_gcs_st.miss++; return 0; }
+    *jidx = s_gcs_tab[t].idx;
     gcs_job* const j = &s_gcs_j[s_gcs_gen & 1u][s_gcs_tab[t].idx];
     u32 st = atomic_load_explicit(&j->state, memory_order_acquire);
     if (st == 2u) { *out = j->res; s_gcs_st.take++; return 1; }
@@ -3895,12 +3901,86 @@ static int eng_gcs_take(const gcs_rng* r, u32 n, u64* out, gcs_job** mine)
     return 0;
 }
 
+/* The hash of these ranges for a probe: a worker's value when there is one,
+ * else computed here. Records the ranges as next frame's job. */
+/* A probe of ranges that already have a job is recorded once a frame: the
+ * same geometry drawn again (shadow maps, passes) adds no record, so the
+ * kick walks distinct ranges only. Records only choose which jobs exist; a
+ * take still compares the ranges exactly. GEOCS_RDEDUP=0 records every
+ * probe again; GEOCS_RDEDUP_PHASE=0|1 (A/B test). */
+static int eng_gcs_rdedup_on(void)
+{
+    if (__builtin_expect(s_gcs_rd_cfg < 0, 0)) {
+        const char* e = getenv("GEOCS_RDEDUP");
+        const char* p = getenv("GEOCS_RDEDUP_PHASE");
+        s_gcs_rd_cfg = !(e && *e == '0');
+        if (p && (*p == '0' || *p == '1')) { s_gcs_rd_phase = *p - '0'; s_gcs_rd_cfg = 1; }
+        fprintf(stderr, "[GEOCS] one record per job and frame (GEOCS_RDEDUP): %s%s\n",
+                s_gcs_rd_cfg ? "ON" : "off",
+                s_gcs_rd_phase >= 0 ? (s_gcs_rd_phase ? " (odd phases)" : " (even phases)") : "");
+    }
+    return s_gcs_rd_cfg && (s_gcs_rd_phase < 0 || (g_ab_phase & 1) == s_gcs_rd_phase);
+}
+
+static u64 eng_gcs_value(const gcs_rng* rg, u32 nrg, u32 l1)
+{
+    u64 h;
+    gcs_job* mine = NULL;
+    u32 jidx = ~0u;
+    if (nrg && eng_gcs_take(rg, nrg, &h, &mine, &jidx)) {
+        if (s_gcs_verify) {
+            s_gcs_st.checked++;
+            if (h != eng_gcs_hash(rg, nrg)) {
+                if (s_gcs_st.differ < 4 && (g.frames % 600u) < 300u)
+                    fprintf(stderr, "[GEOCS] differ: frame %u ranges %u loc %u a 0x%08X len %u%s\n",
+                            g.frames, nrg, rg[0].loc, rg[0].a, rg[0].len,
+                            l1 == GCS_NO_L1 ? " (index)" : "");
+                s_gcs_st.differ++;
+            }
+        }
+    } else {
+        h = eng_gcs_hash(rg, nrg);
+        for (u32 i = 0; i < nrg; i++) s_geo_st.hashb += rg[i].len;
+        if (mine) { mine->res = h; atomic_store_explicit(&mine->state, 2u, memory_order_release); }
+    }
+    if (!nrg) return h;
+    if (jidx != ~0u && eng_gcs_rdedup_on()) {
+        u32* const mk = &s_gcs_jmark[s_gcs_gen & 1u][jidx];
+        if (*mk == g.frames + 1u) { s_gcs_st.rskip++; return h; }
+        *mk = g.frames + 1u;
+    }
+    s_gcs_st.rec++;
+    eng_gcs_record(rg, nrg, l1);
+    return h;
+}
+
+/* Index data hashes on the workers too (they were ~4% of the RSX thread on
+ * the Mac after GEOCS took the vertex hashes). Off by default: iPad in-run
+ * A/B -0.27 +- 0.11 fps (12-04). PS3RECOMP_ENGINE_GEOCS_IDX=1 turns it on;
+ * GEOCS_IDX_PHASE=0|1 (A/B test): on only in PS3_AB phases of that parity. */
+extern volatile int g_ab_phase;
+#define GCS_IDX_MAX 8u
+static int s_gcsi_cfg = -1, s_gcsi_phase = -1;
+static int eng_gcs_idx_on(void)
+{
+    if (__builtin_expect(s_gcsi_cfg < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENGINE_GEOCS_IDX");
+        const char* p = getenv("GEOCS_IDX_PHASE");
+        s_gcsi_cfg = e && *e == '1';
+        if (p && (*p == '0' || *p == '1')) { s_gcsi_phase = *p - '0'; s_gcsi_cfg = 1; }
+        fprintf(stderr, "[GEOCS] index hashes on workers: %s%s\n", s_gcsi_cfg ? "ON" : "off",
+                s_gcsi_phase >= 0 ? (s_gcsi_phase ? " (odd phases)" : " (even phases)") : "");
+    }
+    return s_gcsi_cfg && (s_gcsi_phase < 0 || (g_ab_phase & 1) == s_gcsi_phase) && eng_gcs_on();
+}
+
 static void eng_gcs_frame(void)
 {
     if (!s_gcs_stats || s_gcs_cfg <= 0 || (g.frames % 600u) != 599u) return;
     fprintf(stderr, "[GEOCS] 600 frames: %llu kicks, %llu jobs (%llu by workers), "
             "%llu taken, %llu inline (%llu not started, %llu busy, %llu first of "
-            "epoch/frame, %llu no job), %llu straggler skips, verify %llu/%llu differ\n",
+            "epoch/frame, %llu no job), %llu straggler skips, %llu records (%llu repeats skipped), "
+            "verify %llu/%llu differ\n",
             (unsigned long long)s_gcs_st.kicks, (unsigned long long)s_gcs_st.jobs,
             (unsigned long long)atomic_exchange(&s_gcs_byw, 0),
             (unsigned long long)s_gcs_st.take,
@@ -3908,6 +3988,7 @@ static void eng_gcs_frame(void)
             (unsigned long long)s_gcs_st.self, (unsigned long long)s_gcs_st.busy,
             (unsigned long long)s_gcs_st.stale, (unsigned long long)s_gcs_st.miss,
             (unsigned long long)s_gcs_st.skip_in,
+            (unsigned long long)s_gcs_st.rec, (unsigned long long)s_gcs_st.rskip,
             (unsigned long long)s_gcs_st.differ, (unsigned long long)s_gcs_st.checked);
     memset(&s_gcs_st, 0, sizeof s_gcs_st);
 }
@@ -3952,25 +4033,7 @@ static int eng_geo_vtx_hash(const rsx_vertex_fetch_plan* plan, u32 elo, u32 ehi,
             nrg++;
             i = j;
         }
-        u64 h;
-        gcs_job* mine = NULL;
-        if (nrg && eng_gcs_take(rg, nrg, &h, &mine)) {
-            if (s_gcs_verify) {
-                s_gcs_st.checked++;
-                if (h != eng_gcs_hash(rg, nrg)) {
-                    if (s_gcs_st.differ < 4 && (g.frames % 600u) < 300u)
-                        fprintf(stderr, "[GEOCS] differ: frame %u ranges %u loc %u a 0x%08X len %u\n",
-                                g.frames, nrg, rg[0].loc, rg[0].a, rg[0].len);
-                    s_gcs_st.differ++;
-                }
-            }
-        } else {
-            h = eng_gcs_hash(rg, nrg);
-            for (u32 i = 0; i < nrg; i++) s_geo_st.hashb += rg[i].len;
-            if (mine) { mine->res = h; atomic_store_explicit(&mine->state, 2u, memory_order_release); }
-        }
-        if (nrg) eng_gcs_record(rg, nrg, (u32)(l1 - s_geo_l1));
-        *out = h;
+        *out = eng_gcs_value(rg, nrg, (u32)(l1 - s_geo_l1));
         return 1;
     }
 #else
@@ -4047,6 +4110,27 @@ static const geo_l2* eng_geo_lookup(u32 prim, eng_geo_probe* pr)
         sh.restart_val = rsx_dsp_restart_index(&g.rsx);
         h = XXH3_64bits(&sh, sizeof sh);
         const u32 esz = ia.is_u32 ? 4u : 2u;
+#if defined(__APPLE__)
+        if (dc.n_idx <= GCS_IDX_MAX && eng_gcs_idx_on()) {
+            gcs_rng rg[GCS_IDX_MAX];
+            u32 nrg = 0;
+            for (u32 b = 0; b < dc.n_idx; b++) {
+                const u32 count = dc.idx[b].count;
+                if (!count) continue;
+                const u64 start = (u64)ia.offset + (u64)dc.idx[b].first * esz;
+                const u64 bytes = (u64)count * esz;
+                if (start + bytes > 0x100000000ull) return NULL;
+                const u8* run = eng_guest_ptr(NULL, sh.ia_loc, (u32)start, (u32)bytes);
+                if (!run) return NULL;
+                rg[nrg].p = run; rg[nrg].a = (u32)start; rg[nrg].len = (u32)bytes; rg[nrg].loc = sh.ia_loc;
+                nrg++;
+            }
+            if (nrg) {
+                const u64 hv = eng_gcs_value(rg, nrg, GCS_NO_L1);
+                h = XXH3_64bits_withSeed(&hv, sizeof hv, h);
+            }
+        } else
+#endif
         for (u32 b = 0; b < dc.n_idx; b++) {
             const u32 count = dc.idx[b].count;
             if (!count) continue;
