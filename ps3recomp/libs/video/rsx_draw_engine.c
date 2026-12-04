@@ -1507,7 +1507,34 @@ static const char s_eng_txf_fn[] =
     "float4 rsx_txf(float4 c, int m) {\n"
     "  if (m & 2) c.rgb = (c.rgb <= 0.04045) ? c.rgb / 12.92 : pow(max((c.rgb + 0.055) / 1.055, 0.0), 2.4);\n"
     "  if (m & 1) c.rgb = c.rgb * 2.0 - 1.0;\n"
+#if defined(__APPLE__)
+    "  if (m & 4) c.a = c.a * 2.0 - 1.0;\n"
+#endif
     "  return c;\n}\n";
+
+#if defined(__APPLE__)
+#include "rsx_texture_layout.h"   /* rsx_texture_component_remap, RSX_REMAP_ZERO */
+/* TXF_ALPHA (Apple port; default on, =0 = the D3D12 behaviour): BIASED
+ * unsigned_remap expands ALPHA too, as on hardware. RPCS3 applies it to all
+ * four channels (RSXTexture.cpp format_ex: shuffle_mask_bits(0xF) for
+ * UNSIGNED_REMAP_BIASED; RSXFragmentTextureOps.glsl EXPAND_A). D3D12 TEX_XF
+ * expands RGB only. inFamous' sun pass (fp b5bee0ac / 9068fbcf) reads the
+ * G-buffer normal's alpha as h1.w and undoes the expand itself
+ * (h3.w = h1.w * 0.5 + 0.5) before it scales the ambient term by it: unexpanded,
+ * that factor is 0.5 + a/2 instead of a, so every lit surface got too much
+ * ambient light (M5 "near surfaces too bright / too cool"). Per unit, as bit
+ * 16 + unit of the pipeline key's texk; only when the alpha output reads a
+ * texture channel (a forced constant is not expanded). */
+static int eng_txf_alpha_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        v = eng_env_flag("TXF_ALPHA", 1);
+        if (!v) fprintf(stderr, "[rsx engine] TXF_ALPHA off: BIASED remap expands RGB only\n");
+    }
+    return v;
+}
+#endif
 
 /* Every Sample / SampleBias / SampleLevel of a unit with a mode becomes
  * rsx_txf(<sample>, mode). Returns how many it wrapped, or -1 when the
@@ -1517,7 +1544,10 @@ static int eng_fp_txf_rewrite(char* hlsl, size_t cap, u32 texk)
     int patched = 0;
     static const char* const meth[3] = { "Sample(", "SampleBias(", "SampleLevel(" };
     for (int u = 0; u < 8; u++) {
-        const int m = (int)((texk >> (2 * u)) & 3u);
+        int m = (int)((texk >> (2 * u)) & 3u);
+#if defined(__APPLE__)
+        if ((texk >> (16 + u)) & 1u) m |= 4;
+#endif
         if (!m) continue;
         for (int form = 0; form < 2; form++)
         for (int mi = 0; mi < 3; mi++) {
@@ -2618,7 +2648,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     if (!fixed && g.texk) {
         const u32 used = eng_fp_tex_mask(fm, fp_uc, fp_size);
         for (u32 u = 0; u < 8; u++)
-            if ((used >> u) & 1u) texk |= g.texk & (3u << (2 * u));
+            if ((used >> u) & 1u) texk |= g.texk & ((3u << (2 * u)) | (1u << (16 + u)));
     }
 
     const u32 dbt = (!fixed && g.dbt) ? 1u : 0u;
@@ -2785,6 +2815,21 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     }
     g.pipelines[g.n_pipelines].ps_hash = g.ps_hash =
         eng_fnv1a(s_ps_hlsl, (u32)strlen(s_ps_hlsl), 1469598103934665603ull);
+#if defined(__APPLE__)
+    /* PS3RECOMP_ENGINE_FP_UCODE=<dir> (Apple port, test): the guest fragment
+     * ucode of each new program as <dir>/fp_<ps hash>.ucode (the hash names the
+     * PS3RECOMP_METAL_SHADER_DUMP file), for offline decoding (precision bits). */
+    if (!fixed && fp_uc && fp_size) {
+        static const char* ud = (const char*)1;
+        if (ud == (const char*)1) { ud = getenv("PS3RECOMP_ENGINE_FP_UCODE"); if (ud && !*ud) ud = NULL; }
+        if (ud) {
+            char path[1024];
+            snprintf(path, sizeof path, "%s/fp_%016llx.ucode", ud, (unsigned long long)g.ps_hash);
+            FILE* f = fopen(path, "wb");
+            if (f) { fwrite(fp_uc, 1, fp_size, f); fclose(f); }
+        }
+    }
+#endif
     g.n_pipelines++;
     g.pipe_index[pslot] = (u16)g.n_pipelines;
     *out_fixed = fixed;
@@ -4379,6 +4424,25 @@ static long eng_trace_at(void)
 }
 static void eng_trace_tick(u32 frame)
 {
+#if defined(__APPLE__)
+    /* PS3RECOMP_ENGINE_TRACE_FILE=<path> (Apple port, test): when that file
+     * exists, trace the next frame and delete the file, so a script can trace
+     * the frames it picks (several per run), whatever the run's speed. */
+    {
+        static const char* tf = (const char*)1;
+        if (tf == (const char*)1) { tf = getenv("PS3RECOMP_ENGINE_TRACE_FILE"); if (tf && !*tf) tf = NULL; }
+        if (tf && (frame & 7u) == 0u && (eng_trace_at() < 0 || (long)frame > eng_trace_at())) {
+            FILE* f = fopen(tf, "r");
+            if (f) {
+                fclose(f);
+                remove(tf);
+                s_trace_at = (long)frame + 1;
+                fprintf(stderr, "[eng-trace] tracing frame %ld (trace file)\n", s_trace_at);
+                return;
+            }
+        }
+    }
+#endif
     if (eng_trace_at() >= 0 || s_trace_at_sec < 0.0) return;
     static double t0 = -1.0;
     struct timespec ts;
@@ -4538,7 +4602,11 @@ static void eng_trace_pass_boundary(int frame_end)
     }
     s_trace_pass++;
     s_trace_prev = ENG_INVALID;
+#if defined(__APPLE__)
+    if (frame_end) { s_trace_pass = 0; return; }   /* next traced frame counts from p001 again */
+#else
     if (frame_end) return;
+#endif
     s_trace_prev_off = off; s_trace_prev_w = sf.clip_w; s_trace_prev_h = sf.clip_h;
 }
 
@@ -4674,6 +4742,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         /* From the register, whatever the unit ends up reading (guest upload,
          * live target, copy), as the D3D12 backend sets it at bind time. */
         if (u < 8) g.texk |= eng_tex_xf_mode(u, &t) << (2 * u);
+#if defined(__APPLE__)
+        if (u < 8 && ((g.texk >> (2 * u)) & 1u) && eng_txf_alpha_on()) {
+            u8 sel[4];
+            rsx_texture_component_remap(t.remap, t.format & 0x9Fu, sel);
+            if (sel[0] < RSX_REMAP_ZERO) g.texk |= 1u << (16 + u);
+        }
+#endif
 
         /* The depth target at this address (zc), and the same if this draw
          * is not testing against it (zi). */
@@ -5244,6 +5319,27 @@ static void sink_end(void* user, const rsx_dispatch* r)
                 o += snprintf(tx + o, sizeof tx - o, "%s%.4g/%.4g/%.4g", k ? "," : "", f[0], f[1], f[2]);
             }
         }
+#if defined(__APPLE__)
+        /* Apple port (test): blend factors, equation and blend colour of a
+         * blended draw; PS3RECOMP_ENGINE_TRACE_ALLC=1 adds every inline
+         * fragment constant (all four lanes) of programs above 8 constants. */
+        if (rs.blend_enable && o < (int)sizeof tx - 64)
+            o += snprintf(tx + o, sizeof tx - o, " bf=%X/%X,%X/%X eq=%X/%X bc=%08X",
+                          rs.sf_rgb, rs.df_rgb, rs.sf_a, rs.df_a, rs.eq_rgb, rs.eq_a,
+                          rsx_dsp_reg(&g.rsx, 0x031Cu));
+        {
+            static int allc = -1;
+            if (allc < 0) allc = eng_env_flag("PS3RECOMP_ENGINE_TRACE_ALLC", 0);
+            if (allc && g.fp_constants.count > 8) {
+                fprintf(stderr, "[eng-trace] f%u consts ps=%016llx", g.frames, (unsigned long long)g.ps_hash);
+                for (u32 k = 0; k < g.fp_constants.count; k++) {
+                    float f[4]; memcpy(f, g.fp_constants.values[k], 16);
+                    fprintf(stderr, " c%u=%.5g/%.5g/%.5g/%.5g", k, f[0], f[1], f[2], f[3]);
+                }
+                fprintf(stderr, "\n");
+            }
+        }
+#endif
         fprintf(stderr, "[eng-trace] f%u draw prim=%u n=%u tgt=s%u(%08X %ux%u fmt%d)x%u z=%s%s"
                         " blend=%d dt=%d dw=%d cmask=%X fixed=%d sh=%X db=%u[%.5f,%.5f] st=%u pk=%X ps=%016llx%s\n",
                 g.frames, prim, n_draw, target, g.surfaces[target].offset,
