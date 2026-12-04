@@ -2308,6 +2308,7 @@ typedef struct {
     u8 blend;   /* PASS_DUMP: blending on */
     u8 zwrite;  /* PASS_DUMP: writes depth */
     u64 fph;    /* PASS_DUMP: fragment program (HLSL) hash */
+    u32 vstride; /* ENC_VERIFY: the vertex layout stride */
 } EngPipeline;
 static EngPipeline s_eng_pipe[ENG_MAX_PIPES];
 static u32 s_eng_pipe_count;
@@ -2388,6 +2389,9 @@ static int s_eng_vcb_valid;
 static u64 s_eng_vcb_gen;
 static u32 s_eng_vcb_off, s_eng_vcb_bytes, s_eng_vcb_tail_bytes;
 static u8  s_eng_vcb_tail[64];
+/* The last fragment constant block staged in this commit (FCB_DEDUP). */
+static int s_eng_fcb_valid;
+static u32 s_eng_fcb_off, s_eng_fcb_bytes;
 
 /* What the bind_* calls have accumulated for the next draw. */
 static EngRecord s_eng_pending;
@@ -3153,6 +3157,7 @@ static void eng_shutdown(void* user)
     s_eng_stage = NULL;
     s_eng_stage_used = s_eng_stage_cap = 0;
     s_eng_vcb_valid = 0;
+    s_eng_fcb_valid  = 0;
     s_eng_helper_lib = nil;
     s_eng_blit_pso = nil;
     s_eng_depth_pso = nil;
@@ -3841,6 +3846,7 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     s_eng_pipe[slot].blend  = rs->blend_enable ? 1 : 0;
     s_eng_pipe[slot].zwrite = (rs->depth_test && rs->depth_write) ? 1 : 0;
     s_eng_pipe[slot].fph    = fnv1a64(ps_hlsl, (u32)strlen(ps_hlsl), 1469598103934665603ull);
+    s_eng_pipe[slot].vstride = vertex_stride;
     /* CULL_FACE FRONT=0x0404 BACK=0x0405 FRONT_AND_BACK=0x0408 (front here,
      * as in the D3D12 engine); FRONT_FACE CW=0x0900 CCW=0x0901. */
     s_eng_pipe[slot].cull = MTLCullModeNone;
@@ -3865,6 +3871,31 @@ static void eng_pipeline_release(void* user, u32 pipeline)
 }
 
 /* ---- per-draw binding ---------------------------------------------------- */
+
+/* RSX thread trim 3 switches (Apple, Metal encode). NAME=0 is the old path,
+ * NAME=1 the new one; with neither, `def`. NAME_PHASE=0|1 (A/B test): on only
+ * in PS3_AB phases of that parity. Read where each takes effect: per bind for
+ * FCB_DEDUP, once per render encoder for the encode switches. */
+extern volatile int g_ab_phase;
+typedef struct { const char* name; int on, ph; } EngSw;
+static int eng_sw(EngSw* s, int def)
+{
+    if (__builtin_expect(s->on == -2, 0)) {
+        char pn[64];
+        snprintf(pn, sizeof pn, "%s_PHASE", s->name);
+        const char* e = getenv(s->name);
+        const char* p = getenv(pn);
+        s->ph = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+        s->on = (s->ph >= 0) ? 1 : (e && *e) ? (*e != '0') : def;
+        fprintf(stderr, "[rsx metal] %s %s%s\n", s->name, s->on ? "on" : "off",
+                s->ph < 0 ? "" : (s->ph ? " (odd A/B phases)" : " (even A/B phases)"));
+    }
+    return s->on && (s->ph < 0 || (g_ab_phase & 1) == s->ph);
+}
+static EngSw s_sw_fcb      = { "FCB_DEDUP", -2, -1 };
+static EngSw s_sw_tex_same = { "ENC_TEX_SAME", -2, -1 };
+static EngSw s_sw_vb_base  = { "ENC_VB_BASE", -2, -1 };
+static int eng_vb_base_ok(void);
 
 static int eng_sampler_slot(const rsx_be_sampler_desc* d)
 {
@@ -4019,12 +4050,27 @@ static void eng_bind_vs_constants_split(void* user, const void* a, u32 a_bytes,
     s_eng_pending.vs_cb_bytes = bytes;
 }
 
+/* FCB_DEDUP (RSX trim 3): a draw whose fragment constant block (constants +
+ * fp_alpha) has the same bytes as the last block staged in this commit binds
+ * that block again: no copy, and the encoder keeps the bound offset (no
+ * setFragmentBufferOffset). The compare reads the staged bytes themselves.
+ * A commit forgets the block, as for VCB_DEDUP. FCB_DEDUP=0: stage every
+ * draw's block (old path). */
 static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
     (void)eng_rec_room();
+    if (bytes && s_eng_fcb_valid && bytes == s_eng_fcb_bytes && s_eng_stage &&
+        eng_sw(&s_sw_fcb, 0) && !memcmp(s_eng_stage + s_eng_fcb_off, data, bytes)) {
+        s_eng_pending.ps_cb_off   = s_eng_fcb_off;
+        s_eng_pending.ps_cb_bytes = bytes;
+        return;
+    }
     if (!eng_stage_copy(data, bytes, &s_eng_pending.ps_cb_off)) bytes = 0;
     s_eng_pending.ps_cb_bytes = bytes;
+    s_eng_fcb_valid = bytes != 0;
+    s_eng_fcb_off   = s_eng_pending.ps_cb_off;
+    s_eng_fcb_bytes = bytes;
 }
 
 static void eng_bind_textures(void* user, const u32* textures,
@@ -4072,7 +4118,14 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
     if (!vertex_count || !stride) return;
     if (!eng_rec_room()) { s_eng_dropped++; return; }
     u32 vb_off = 0, ib_off = 0;
-    if (!eng_stage_copy(vertices, vertex_count * stride, &vb_off)) return;
+    if (eng_sw(&s_sw_vb_base, 0) && eng_vb_base_ok()) {
+        /* ENC_VB_BASE: start the vertices on a multiple of the stride, so
+         * every staged draw binds the stage at offset 0 (up to one stride of
+         * padding per draw). Only the layout of the stage changes. */
+        if (!eng_stage_reserve(vertex_count * stride + stride, &vb_off)) return;
+        vb_off += (stride - vb_off % stride) % stride;
+        memcpy(s_eng_stage + vb_off, vertices, (size_t)vertex_count * stride);
+    } else if (!eng_stage_copy(vertices, vertex_count * stride, &vb_off)) return;
     if (indices && index_count &&
         !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off))
         return;
@@ -4214,12 +4267,61 @@ typedef struct {
     const void* fsamp[RSX_BE_MAX_TEXTURES];
     const void* vtex[RSX_BE_MAX_VERTEX_TEXTURES];
     const void* vsamp[RSX_BE_MAX_VERTEX_TEXTURES];
+    const EngRecord* last;      /* ENC_TEX_SAME: the last record whose units were set */
+    int tex_same, vb_base;      /* the switches, fixed for the whole encoder */
 } EngEncState;
+
+/* ENC_TEX_SAME (RSX trim 3): the record's units (tex, samp, vtex, vsamp,
+ * contiguous) equal those of the last draw of this encoder, so the 20-unit
+ * resolve-and-compare loop would set nothing and note nothing new (same
+ * handles, same commit serial). ENC_TEX_SAME=0: run the loop every draw.
+ * ENC_VB_BASE (RSX trim 3): the vertex buffer is bound at vb_off % stride and
+ * the draw starts at vertex vb_off / stride (baseVertex for an indexed draw),
+ * so the bound offset rarely moves: the same bytes are fetched without a
+ * setVertexBufferOffset per draw. eng_draw also starts staged vertices on a
+ * multiple of the stride, so every staged draw binds offset 0 (memo hits keep
+ * their arena offsets). ENC_VB_BASE=0: offset per draw, no padding. */
+#define ENG_REC_UNITS_OFF   offsetof(EngRecord, tex)
+#define ENG_REC_UNITS_BYTES (offsetof(EngRecord, vsamp) + sizeof(((EngRecord*)0)->vsamp) - \
+                             offsetof(EngRecord, tex))
+_Static_assert(offsetof(EngRecord, samp)  == offsetof(EngRecord, tex)  + sizeof(((EngRecord*)0)->tex) &&
+               offsetof(EngRecord, vtex)  == offsetof(EngRecord, samp) + sizeof(((EngRecord*)0)->samp) &&
+               offsetof(EngRecord, vsamp) == offsetof(EngRecord, vtex) + sizeof(((EngRecord*)0)->vtex),
+               "ENC_TEX_SAME compares tex..vsamp as one block");
+static int eng_vb_base_ok(void)
+{
+    static int ok = -1;
+    if (ok < 0) ok = [s_dev supportsFamily:MTLGPUFamilyApple3] ||
+                     [s_dev supportsFamily:MTLGPUFamilyMetal3];
+    return ok;
+}
+
+/* ENC_VERIFY=1 (test, slow-ish): each draw whose unit loop ENC_TEX_SAME skips
+ * resolves its 20 units anyway and counts any that differ from what is bound;
+ * each ENC_VB_BASE draw checks the pipeline's vertex stride is the record's
+ * (baseVertex x stride must land on vb_off). Logs "N checked, M differ" at
+ * 1k, 2k, 4k ... draws; M must be 0. */
+static int eng_enc_verify_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("ENC_VERIFY"); v = (e && *e) ? *e != '0' : 0; }
+    return v;
+}
+static void eng_enc_verify_note(const char* what, u64* checked, u64* differ, int bad)
+{
+    ++*checked;
+    if (bad) ++*differ;
+    if (*checked >= 1024u && (*checked & (*checked - 1u)) == 0)
+        fprintf(stderr, "[rsx metal] ENC_VERIFY %s: %llu checked, %llu differ\n", what,
+                (unsigned long long)*checked, (unsigned long long)*differ);
+}
 
 static void eng_enc_state_reset(EngEncState* st)
 {
     memset(st, 0, sizeof *st);
     st->cull = st->wind = -1;
+    st->tex_same = eng_sw(&s_sw_tex_same, 0);
+    st->vb_base  = eng_sw(&s_sw_vb_base, 0) && eng_vb_base_ok();
 }
 
 /* eng_obj_enc without ARC traffic, for eng_encode_draw. */
@@ -4270,12 +4372,22 @@ static void eng_encode_draw(__unsafe_unretained id<MTLRenderCommandEncoder> enc,
      * Memo hits read the memo's own buffer instead. */
     __unsafe_unretained id<MTLBuffer> vbuf = r->arena ? s_eng_arena : stage;
     const void* vbp = (__bridge const void*)vbuf;
+    u32 vb_bind = r->vb_off, vb_first = 0;
+    if (st->vb_base) {
+        vb_first = r->vb_off / r->stride;
+        vb_bind  = r->vb_off - vb_first * r->stride;
+        if (__builtin_expect(eng_enc_verify_on(), 0)) {
+            static u64 n, bad;
+            eng_enc_verify_note("ENC_VB_BASE", &n, &bad,
+                                p->vstride != r->stride || vb_bind + vb_first * r->stride != r->vb_off);
+        }
+    }
     if (!st->vb_set || st->vb_buf != vbp) {
-        [enc setVertexBuffer:vbuf offset:r->vb_off atIndex:MTL_VB_INDEX];
-        st->vb_set = 1; st->vb_off = r->vb_off; st->vb_buf = vbp;
-    } else if (st->vb_off != r->vb_off) {
-        [enc setVertexBufferOffset:r->vb_off atIndex:MTL_VB_INDEX];
-        st->vb_off = r->vb_off;
+        [enc setVertexBuffer:vbuf offset:vb_bind atIndex:MTL_VB_INDEX];
+        st->vb_set = 1; st->vb_off = vb_bind; st->vb_buf = vbp;
+    } else if (st->vb_off != vb_bind) {
+        [enc setVertexBufferOffset:vb_bind atIndex:MTL_VB_INDEX];
+        st->vb_off = vb_bind;
     }
     if (r->vs_cb_bytes) {
         if (!st->vcb_set) {
@@ -4295,6 +4407,9 @@ static void eng_encode_draw(__unsafe_unretained id<MTLRenderCommandEncoder> enc,
             st->fcb_off = r->ps_cb_off;
         }
     }
+    if (!st->tex_same || !st->last ||
+        memcmp((const u8*)st->last + ENG_REC_UNITS_OFF, (const u8*)r + ENG_REC_UNITS_OFF,
+               ENG_REC_UNITS_BYTES) != 0) {
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
         const void* tp = eng_obj_enc_raw(r->tex[u]);
         if (!tp) tp = (__bridge const void*)s_null_tex;
@@ -4323,11 +4438,40 @@ static void eng_encode_draw(__unsafe_unretained id<MTLRenderCommandEncoder> enc,
             [enc setVertexSamplerState:sm atIndex:MTL_VSAMP_INDEX(u)]; st->vsamp[u] = sp;
         }
     }
+    } else if (__builtin_expect(eng_enc_verify_on(), 0)) {
+        static u64 n, bad;
+        int d = 0;
+        for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+            const void* tp = eng_obj_enc_raw(r->tex[u]);
+            if (!tp) tp = (__bridge const void*)s_null_tex;
+            const void* sp = (__bridge const void*)(r->samp[u] >= 0 ? s_eng_samp[r->samp[u]].samp
+                                                                     : s_default_sampler);
+            d |= st->ftex[u] != tp || st->fsamp[u] != sp;
+        }
+        for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
+            const void* tp = eng_obj_enc_raw(r->vtex[u]);
+            if (!tp) tp = (__bridge const void*)s_null_tex;
+            const void* sp = (__bridge const void*)(r->vsamp[u] >= 0 ? s_eng_samp[r->vsamp[u]].samp
+                                                                      : s_default_sampler);
+            d |= st->vtex[u] != tp || st->vsamp[u] != sp;
+        }
+        eng_enc_verify_note("ENC_TEX_SAME", &n, &bad, d);
+    }
+    st->last = r;
     /* An indexed draw is really indexed here: the index buffer is what keeps a
      * strip's shared vertices from being fetched and uploaded per triangle.
      * Only a rebuilt triangle list is ever indexed; points and lines arrive as
      * the guest issued them. */
-    if (r->index_count)
+    if (r->index_count && vb_first)
+        [enc drawIndexedPrimitives:r->topology
+                        indexCount:r->index_count
+                         indexType:MTLIndexTypeUInt32
+                       indexBuffer:vbuf
+                 indexBufferOffset:r->ib_off
+                     instanceCount:1
+                        baseVertex:(NSInteger)vb_first
+                      baseInstance:0];
+    else if (r->index_count)
         [enc drawIndexedPrimitives:r->topology
                         indexCount:r->index_count
                          indexType:MTLIndexTypeUInt32
@@ -4335,7 +4479,7 @@ static void eng_encode_draw(__unsafe_unretained id<MTLRenderCommandEncoder> enc,
                  indexBufferOffset:r->ib_off];
     else
         [enc drawPrimitives:r->topology
-                vertexStart:0 vertexCount:r->vertex_count];
+                vertexStart:vb_first vertexCount:r->vertex_count];
 }
 
 /* Is this record aimed at exactly these colour attachments, in this order? */
@@ -5278,6 +5422,7 @@ static void eng_commit_async(id<MTLTexture> present_dst, int nowait)
     s_eng_rec_minpos = UINT64_MAX;
     s_eng_stage_used = 0;
     s_eng_vcb_valid  = 0;
+    s_eng_fcb_valid  = 0;
     eng_collect_retired_objects();
     if (s_enc_stats) {
         static u64 last; static u32 commits;
@@ -5363,6 +5508,7 @@ static void eng_encode_and_commit_ex(id<MTLTexture> present_dst, int nowait)
         s_eng_rec_minpos = UINT64_MAX;
         s_eng_stage_used = 0;
         s_eng_vcb_valid  = 0;
+        s_eng_fcb_valid  = 0;
         eng_collect_retired_objects();
     }
 }
@@ -5679,6 +5825,7 @@ void rsx_metal_backend_bg_trim(void)
             [s_eng_arena setPurgeableState:MTLPurgeableStateEmpty];
         }
         s_bg_trimmed = 1;
+        s_eng_fcb_valid = 0;        /* FCB_DEDUP compares against the emptied stage */
         fprintf(stderr, "[ios-mem] trim: texture pool %llu MB, stage ring %llu MB, geometry memo "
                 "%llu MB let go; kept: textures and targets %llu MB; Metal total now %llu MB\n",
                 (unsigned long long)(pool >> 20), (unsigned long long)(ring >> 20),
