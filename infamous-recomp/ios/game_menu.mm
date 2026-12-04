@@ -683,11 +683,15 @@ extern "C" void port_game_menu_test(const char* what)
 extern "C" void port_game_menu_attach(void* uiwindow)
 {
     s_win = (__bridge UIWindow*)uiwindow;
-    UNUserNotificationCenter* c = UNUserNotificationCenter.currentNotificationCenter;
-    [c removePendingNotificationRequestsWithIdentifiers:@[ kReopenNote ]];
+    /* Off the main thread: the remove waits on the notification service (XPC), which in the
+     * iOS 27.2 Simulator never answers (the app hung before the game started). */
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        UNUserNotificationCenter* c = UNUserNotificationCenter.currentNotificationCenter;
+        [c removePendingNotificationRequestsWithIdentifiers:@[ kReopenNote ]];
 #if !TARGET_OS_TV
-    [c removeDeliveredNotificationsWithIdentifiers:@[ kReopenNote ]];
+        [c removeDeliveredNotificationsWithIdentifiers:@[ kReopenNote ]];
 #endif
+    });
 }
 
 /* Main thread, from the SDL event watch. Returns 1 when the menu used the event. */
