@@ -724,14 +724,32 @@ static MTLCompileOptions* guest_compile_options(int frag)
     return o;
 }
 
+/* MSL_SALT=<text> (test): a comment line in front of every guest program,
+ * so a new salt makes each compile a miss in Metal's own compiler cache
+ * (a cold start, as after a new build). Output is the same. */
+static const char* s_msl_salt;
+
+static NSString* guest_msl_source(const char* msl)
+{
+    NSString* s = [NSString stringWithUTF8String:msl];
+    if (s_msl_salt && *s_msl_salt)
+        s = [[NSString stringWithFormat:@"// salt %@\n", [NSString stringWithUTF8String:s_msl_salt]]
+                stringByAppendingString:s];
+    return s;
+}
+
+static id<MTLLibrary> pw_take(const char* msl, int frag);
+
 /* MSL source -> its `main0` function, or nil with the compiler's diagnostic
  * on stderr. */
 static id<MTLFunction> compile_guest_function(const char* msl, const char* what, int frag)
 {
     NSError* err = nil;
-    id<MTLLibrary> lib = [s_dev newLibraryWithSource:[NSString stringWithUTF8String:msl]
-                                             options:guest_compile_options(frag)
-                                               error:&err];
+    id<MTLLibrary> lib = pw_take(msl, frag);
+    if (!lib)
+        lib = [s_dev newLibraryWithSource:guest_msl_source(msl)
+                                  options:guest_compile_options(frag)
+                                    error:&err];
     if (!lib) {
         fprintf(stderr, "[RSX metal] %s: MSL compile failed: %s\n", what,
                 [[err localizedDescription] UTF8String]);
@@ -3555,7 +3573,7 @@ static void cst_add(int k, double t0, const char* what)
  * a terminal run only with MSL_CACHE_DIR=<dir>. MSL_CACHE=0 off.
  * MSL_CACHE_VERIFY=1 (test): translate anyway and compare with the file. */
 static int  s_mc_on = -1, s_mc_verify;
-static char s_mc_dir[1024];
+static char s_mc_dir[1024], s_mc_prev[1400];
 static char s_mc_buf[512 * 1024];
 static unsigned s_mc_hit, s_mc_miss, s_mc_checked, s_mc_differ;
 
@@ -3610,9 +3628,24 @@ static int mc_on(void)
     if (!dir) { fprintf(stderr, "[msl-cache] cannot open %s: off\n", base); return 0; }
     struct dirent* de;
     char old[1400];
+    /* The newest other build folder stays for the shader prewarm (its
+     * programs are compiled, never used as this build's translation). */
+    time_t prev_t = 0;
+    s_mc_prev[0] = 0;
+    while ((de = readdir(dir))) {
+        if (de->d_name[0] == '.' || !strcmp(de->d_name, id)) continue;
+        struct stat sb;
+        snprintf(old, sizeof old, "%s/%s", base, de->d_name);
+        if (stat(old, &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_mtime >= prev_t) {
+            prev_t = sb.st_mtime;
+            snprintf(s_mc_prev, sizeof s_mc_prev, "%s", old);
+        }
+    }
+    rewinddir(dir);
     while ((de = readdir(dir))) {
         if (de->d_name[0] == '.' || !strcmp(de->d_name, id)) continue;
         snprintf(old, sizeof old, "%s/%s", base, de->d_name);
+        if (!strcmp(old, s_mc_prev)) continue;
         mc_rmtree_files(old);
     }
     closedir(dir);
@@ -3676,6 +3709,207 @@ static void mc_log(void)
                 s_mc_hit, s_mc_miss, s_mc_checked, s_mc_differ);
     else
         fprintf(stderr, "[msl-cache] %u hits, %u misses\n", s_mc_hit, s_mc_miss);
+}
+
+/* Shader prewarm (Apple). compile_guest_function runs on the frame clock
+ * thread. With Metal's own compiler cache warm it costs ~0.3 ms, but a miss
+ * there (a new build, other compile options) is a real compile in
+ * MTLCompilerService: 50 ms to seconds for one program on a busy device. A
+ * cold Mac soak spent 133 s in it (6 s for one program), and every long
+ * flip stall had the frame clock in it (PORT_LOG 12-04, freeze hunt).
+ * At start, MSL_PREWARM_THREADS (default 2) background threads at utility
+ * QoS compile every program of the MSL cache: this build's folder first,
+ * oldest file first (the order the last run met them), then what only the
+ * previous build's folder has. compile_guest_function takes a prewarmed
+ * library only for the same source text and kind, so the output is exact.
+ * A program not started yet is dropped from the list and compiled there as
+ * before; one being compiled is not waited for (the worker runs at a lower
+ * QoS), the frame clock compiles it too and the worker's copy is dropped.
+ * MSL_PREWARM=0 off. Logs [prewarm]. */
+typedef struct {
+    u64     h;       /* fnv1a64 of the MSL text */
+    char*   msl;     /* malloc'd; freed once the entry is done with */
+    void*   lib;     /* CFBridgingRetain'd id<MTLLibrary> */
+    time_t  mt;
+    u8      frag;
+    u8      cur;     /* from this build's folder */
+    u8      state;   /* PW_* */
+} pw_entry;
+enum { PW_QUEUED, PW_BUSY, PW_READY, PW_DONE, PW_DROP };
+static pw_entry*       s_pw;
+static u32             s_pw_n, s_pw_cap, s_pw_next, s_pw_live, s_pw_threads;
+static int             s_pw_on;
+static pthread_mutex_t s_pw_lk = PTHREAD_MUTEX_INITIALIZER;
+static unsigned        s_pw_hit, s_pw_early, s_pw_busy, s_pw_built, s_pw_fail, s_pw_ncur;
+static double          s_pw_t0;
+
+static void pw_log(const char* why)
+{
+    fprintf(stderr, "[prewarm] %s: %u programs (%u this build, %u previous), %u compiled, "
+            "%u failed, %.0f ms; used %u, not started %u, busy %u\n",
+            why, s_pw_n, s_pw_ncur, s_pw_n - s_pw_ncur, s_pw_built, s_pw_fail,
+            cst_now_ms() - s_pw_t0, s_pw_hit, s_pw_early, s_pw_busy);
+}
+
+static int pw_cmp(const void* a, const void* b)
+{
+    const pw_entry* x = (const pw_entry*)a;
+    const pw_entry* y = (const pw_entry*)b;
+    if (x->cur != y->cur) return x->cur ? -1 : 1;
+    return (x->mt > y->mt) - (x->mt < y->mt);
+}
+
+static void pw_load_dir(const char* dirpath, int cur)
+{
+    DIR* d = opendir(dirpath);
+    if (!d) return;
+    struct dirent* de;
+    char p[1600];
+    while ((de = readdir(d))) {
+        const char k = de->d_name[0];
+        const size_t nl = strlen(de->d_name);
+        if ((k != 'f' && k != 'v') || nl < 5 || strcmp(de->d_name + nl - 4, ".msl")) continue;
+        snprintf(p, sizeof p, "%s/%s", dirpath, de->d_name);
+        FILE* f = fopen(p, "rb");
+        if (!f) continue;
+        struct stat sb;
+        char head[64];
+        if (fstat(fileno(f), &sb) != 0 || sb.st_size <= 0 || sb.st_size > (off_t)sizeof s_mc_buf ||
+            !fgets(head, sizeof head, f) || strncmp(head, "//mc ", 5)) { fclose(f); continue; }
+        char* msl = (char*)malloc((size_t)sb.st_size + 1);
+        const size_t n = msl ? fread(msl, 1, (size_t)sb.st_size, f) : 0;
+        fclose(f);
+        if (!n) { free(msl); continue; }
+        msl[n] = 0;
+        const u64 h = fnv1a64(msl, (u32)n, 1469598103934665603ull);
+        const u8 frag = k == 'f';
+        int dup = 0;
+        for (u32 i = 0; i < s_pw_n && !dup; i++)
+            dup = s_pw[i].h == h && s_pw[i].frag == frag && !strcmp(s_pw[i].msl, msl);
+        if (dup) { free(msl); continue; }
+        if (s_pw_n == s_pw_cap) {
+            const u32 nc = s_pw_cap ? s_pw_cap * 2 : 256;
+            pw_entry* ne = (pw_entry*)realloc(s_pw, nc * sizeof *ne);
+            if (!ne) { free(msl); break; }
+            s_pw = ne; s_pw_cap = nc;
+        }
+        pw_entry* e = &s_pw[s_pw_n++];
+        memset(e, 0, sizeof *e);
+        e->h = h; e->msl = msl; e->mt = sb.st_mtime; e->frag = frag; e->cur = (u8)cur;
+        if (cur) s_pw_ncur++;
+    }
+    closedir(d);
+}
+
+static void* pw_worker(void* arg)
+{
+    (void)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    pthread_setname_np("msl-prewarm");
+    for (;;) {
+        pthread_mutex_lock(&s_pw_lk);
+        while (s_pw_next < s_pw_n && s_pw[s_pw_next].state != PW_QUEUED) s_pw_next++;
+        if (s_pw_next >= s_pw_n) {
+            if (--s_pw_live == 0) pw_log("done");
+            pthread_mutex_unlock(&s_pw_lk);
+            return NULL;
+        }
+        pw_entry* e = &s_pw[s_pw_next++];
+        e->state = PW_BUSY;
+        const char* msl = e->msl;
+        const int frag = e->frag;
+        pthread_mutex_unlock(&s_pw_lk);
+        @autoreleasepool {
+            NSError* err = nil;
+            id<MTLLibrary> lib = [s_dev newLibraryWithSource:guest_msl_source(msl)
+                                                     options:guest_compile_options(frag)
+                                                       error:&err];
+            pthread_mutex_lock(&s_pw_lk);
+            if (lib) s_pw_built++; else s_pw_fail++;
+            if (lib && e->state == PW_BUSY) {
+                e->lib = (void*)CFBridgingRetain(lib);
+                e->state = PW_READY;
+            } else {
+                free(e->msl);
+                e->msl = NULL;
+                e->state = PW_DONE;
+            }
+            pthread_mutex_unlock(&s_pw_lk);
+        }
+    }
+}
+
+/* A prewarmed library of exactly this source, or nil (compile it here). */
+static id<MTLLibrary> pw_take(const char* msl, int frag)
+{
+    if (!s_pw_on) return nil;
+    const u64 h = fnv1a64(msl, (u32)strlen(msl), 1469598103934665603ull);
+    id<MTLLibrary> lib = nil;
+    int log = 0;
+    pthread_mutex_lock(&s_pw_lk);
+    for (u32 i = 0; i < s_pw_n; i++) {
+        pw_entry* e = &s_pw[i];
+        if (e->h != h || e->frag != (u8)!!frag || !e->msl || e->state == PW_DONE ||
+            e->state == PW_DROP || strcmp(e->msl, msl)) continue;
+        if (e->state == PW_BUSY) {
+            e->state = PW_DROP;      /* the worker frees it when it is done */
+            s_pw_busy++;
+        } else {
+            if (e->state == PW_READY) {
+                lib = (id<MTLLibrary>)CFBridgingRelease(e->lib);
+                e->lib = NULL;
+                s_pw_hit++;
+            } else {
+                s_pw_early++;
+            }
+            free(e->msl);
+            e->msl = NULL;
+            e->state = PW_DONE;
+        }
+        const unsigned all = s_pw_hit + s_pw_early + s_pw_busy;
+        log = all == 1 || all % 50 == 0;
+        break;
+    }
+    if (log) pw_log("use");
+    pthread_mutex_unlock(&s_pw_lk);
+    return lib;
+}
+
+static void pw_start(void)
+{
+    static int started;
+    if (started) return;
+    started = 1;
+    const char* e = getenv("MSL_PREWARM");
+    if ((e && *e == '0') || !mc_on()) return;
+    s_pw_t0 = cst_now_ms();
+    pw_load_dir(s_mc_dir, 1);
+    if (s_mc_prev[0]) pw_load_dir(s_mc_prev, 0);
+    if (!s_pw_n) { fprintf(stderr, "[prewarm] nothing in the MSL cache yet\n"); return; }
+    qsort(s_pw, s_pw_n, sizeof *s_pw, pw_cmp);
+    /* Settle the lazy statics the workers read before they start. */
+    (void)guest_compile_options(0);
+    (void)guest_compile_options(1);
+    const char* t = getenv("MSL_PREWARM_THREADS");
+    s_pw_threads = (t && *t) ? (u32)atoi(t) : 2;
+    if (s_pw_threads < 1) s_pw_threads = 1;
+    if (s_pw_threads > 8) s_pw_threads = 8;
+    s_pw_on = 1;
+    s_pw_live = s_pw_threads;
+    fprintf(stderr, "[prewarm] %u programs (%u this build, %u previous), %u threads\n",
+            s_pw_n, s_pw_ncur, s_pw_n - s_pw_ncur, s_pw_threads);
+    for (u32 i = 0; i < s_pw_threads; i++) {
+        pthread_t th;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &a, pw_worker, NULL) != 0) {
+            pthread_mutex_lock(&s_pw_lk);
+            s_pw_live--;
+            pthread_mutex_unlock(&s_pw_lk);
+        }
+        pthread_attr_destroy(&a);
+    }
 }
 
 static id<MTLFunction> eng_function(const char* hlsl, int stage,
@@ -5756,6 +5990,8 @@ int rsx_metal_backend_init(u32 width, u32 height, const char* title)
                 [[s_dev name] UTF8String], s_width, s_height,
                 s_guest_shaders ? "on" : (rsx_hlsl_to_msl_available() ? "off (env)" : "off (translator not built)"),
                 s_eng_active ? "register-file draw engine" : "vtable");
+        s_msl_salt = getenv("MSL_SALT");
+        if (s_guest_shaders) pw_start();
         return 0;
     }
 }
