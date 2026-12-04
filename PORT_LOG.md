@@ -167,6 +167,28 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-04 (afternoon) — RSX trims round 19: GEOCS_RDEDUP, PLAN_LIGHT; RSX no longer the iPad limit
+
+Notes: `$WORK_DIR/notes/rsx-trim.md` (trim 5).
+
+- **GEOCS_IDX** (index data hashed on the hash workers too): iPad in-run A/B
+  **−0.27 ± 0.11** (`runs/20261204-131326-ipad-gcsidx-ab`). Now opt-in
+  (`PS3RECOMP_ENGINE_GEOCS_IDX=1`), default off.
+- **GEOCS_RDEDUP** (one next-frame hash job per probe and frame, not one per
+  probe): −0.10 ± 0.09, inside noise. Kept on (less hash work); `GEOCS_RDEDUP=0` = old.
+- **PLAN_LIGHT** (plan memo hit copies only the stable ranges of the last draw's
+  attributes): −0.08 ± 0.17, inside noise (`runs/20261204-133341-ipad-planlight-ab`).
+  Kept on; `PLAN_LIGHT=0` = old. `PS3RECOMP_ENGINE_PLAN_VERIFY=1`: 0 differ.
+- **GEO_PREFETCH** (prefetch of the next draw's vertex data): no effect, dropped.
+- **Where the iPad is now** (`IOS_CPU_LOG_SECS`, `runs/20261204-134230-ipad-cpulog`):
+  RSX thread 73 % busy (was 95 %+), GPU 74–81 %, 616 % CPU in all, P cores at
+  1.80 GHz, 48–57 fps. **The RSX thread is no longer the limit.** The limits now:
+  SPU job throughput (SPURS lanes ~460 % CPU), P-core clock (heat), and the game
+  main thread waiting on SPU jobs. Next work is SPU side.
+- Mac profile of the SPURS threads (`runs/20261204-134200-mac-rsx-gpf`): the host
+  clock read (`gettimeofday` under `clock_gettime(CLOCK_MONOTONIC)`) was **9.3 %**
+  of "spurs kernel 0/1", ~1 % of the other SPURS threads. See entry "Apple host clock".
+
 ## 2026-12-04 (afternoon) — Pooled colour targets (RT_POOL, on)
 
 Notes: `$WORK_DIR/notes/rsx-trim.md` (trim 4).
@@ -323,11 +345,11 @@ Patches: `~/Work/handoff-infamous/nfs-reference/source/tools/patches`.
 | spurs-guard-kick | Skipped: no SPURS job chains in inFAMOUS, only `AddWorkload`. |
 | ppu-stack-guard | Skipped: fixes an NFS-only crash. |
 | audio-receiver-qos / wait | Skipped: both act on the thread that receives cellAudio notify events; inFAMOUS registers none (see row 8). |
-| spu-thread-qos | Switch added (879bba7): `SPU_THREAD_QOS=ut\|df\|in\|ui` (Apple, test; unset = inherit, as before). inFAMOUS has one SPU thread group: the Bink decoder (tid 0x2000, also plays the billboard TVs). Mac: `[spu-qos] ... ut (0)`. iPad A/B: see below. |
+| spu-thread-qos | Switch added (879bba7): `SPU_THREAD_QOS=ut\|df\|in\|ui` (Apple, test; unset = inherit, as before). inFAMOUS has one SPU thread group: the Bink decoder (tid 0x2000, also plays the billboard TVs). Mac: `[spu-qos] ... ut (0)`. No iPad A/B: that thread uses 2–6% of one core in gameplay (`[stallbt]` CPU lines), too little to show in fps. |
 | Mobile 4 ms pump | Already here: `IOS_PUMP_MS=4`. |
 | RecompSaves | Not ported: inFAMOUS saves through cellSaveData already. |
 | gcm-stall-backtrace | Done: flip stall watch, see row 11. |
-| Resume at start (from HANDOFF) | iOS/tvOS save-state build: at start, when Documents/auto.ss is usable (same build), the app asks "Resume where you left off?" (Resume / New start; gamepad ✕ / ○). `SS_RESUME=1` resumes, `SS_RESUME=0` never asks (default in the run tools), `SS_RESUME_AUTO=<secs>:<0\|1>` answers by itself (test). No background save before the game has started. iOS 27.2 Simulator: bg save at 90 s, next start asked, answered Resume, `[ss] load done` 2197 ms, title screen back (runs `simresA`/`simresB` 12-04). Device test pending. |
+| Resume at start (from HANDOFF) | iOS/tvOS save-state build: at start, when Documents/auto.ss is usable (same build), the app asks "Resume where you left off?" (Resume / New start; gamepad ✕ / ○). `SS_RESUME=1` resumes, `SS_RESUME=0` never asks (default in the run tools), `SS_RESUME_AUTO=<secs>:<0\|1>` answers by itself (test). No background save before the game has started. iOS 27.2 Simulator: bg save at 90 s, next start asked, answered Resume, `[ss] load done` 2197 ms, title screen back (runs `simresA`/`simresB` 12-04). iPad (12-04): menu script bg at 100 s, auto.ss saved in 638 ms (frozen 582 ms); next start asked, answered Resume, `[ss] load done` 315 ms, title screen back, game ran on (runs `resA`/`resB`). |
 | Mac save menu | `build-mac-ss`: Game menu Save State (Cmd-S) / Load State (Cmd-L) / Load Quit Save; quit saves auto.ss; Resume prompt at start. Tested 12-04: save.ss frozen 1076 ms, file 261 MB; quit -> auto.ss, exit 0 (`macss1`); menu load at 30 s -> execv -> `[ss] load done` 2918 ms, gameplay frames after (`macss2`); `SS_RESUME=1` loads auto.ss in 1428 ms (`macss3`). Also fixed: iOS start hang in the 27.2 Simulator (notification XPC on the main thread). |
 
 
