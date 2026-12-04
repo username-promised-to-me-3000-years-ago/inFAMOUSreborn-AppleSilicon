@@ -159,6 +159,11 @@ done:
 
 extern "C" int rsx_hlsl_to_msl_available(void) { return 1; }
 
+#ifndef PS3RECOMP_MSL_XLAT_KEY
+#define PS3RECOMP_MSL_XLAT_KEY ""
+#endif
+extern "C" const char* rsx_hlsl_to_msl_key(void) { return PS3RECOMP_MSL_XLAT_KEY; }
+
 extern "C" int rsx_hlsl_to_msl(const char* hlsl, int stage,
                                char* out, u32 out_size,
                                char* log, u32 log_size)
@@ -183,6 +188,8 @@ extern "C" int rsx_hlsl_to_msl(const char* hlsl, int stage,
 #else /* !PS3RECOMP_HAVE_MSL_TRANSLATION */
 
 extern "C" int rsx_hlsl_to_msl_available(void) { return 0; }
+
+extern "C" const char* rsx_hlsl_to_msl_key(void) { return ""; }
 
 extern "C" int rsx_hlsl_to_msl(const char* hlsl, int stage,
                                char* out, u32 out_size,

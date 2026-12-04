@@ -40,6 +40,12 @@ extern "C" {
  * stub is in. A backend asks this once and picks its shader path. */
 int rsx_hlsl_to_msl_available(void);
 
+/* A hash of what the translation is made of (this file and the static
+ * glslang / SPIRV-Tools / spirv-cross libraries, from CMake), or "" when
+ * CMake gave none. The same key means the same MSL for the same HLSL, so a
+ * cache of translations can outlive a build. Translator dylibs are not in it. */
+const char* rsx_hlsl_to_msl_key(void);
+
 /* Translate one HLSL shader whose entry point is `main` into MSL.
  *   hlsl     : NUL-terminated HLSL source, as the decompilers emit it.
  *   stage    : RSX_SHADER_STAGE_VERTEX or RSX_SHADER_STAGE_FRAGMENT.

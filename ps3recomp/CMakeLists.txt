@@ -351,6 +351,42 @@ if(UNIX)
         endif()
         target_link_libraries(ps3recomp_runtime PRIVATE ps3recomp_msl_translation)
         set(PS3RECOMP_MSL_TRANSLATION ON)
+
+        # Translator key for the Metal backend's MSL cache: a hash of what
+        # the translation is made of (this translator's source and the
+        # static glslang / SPIRV-Tools / spirv-cross libraries it links).
+        # A new build with the same translator keeps its cached MSL; a
+        # change to any of these files re-runs CMake and gives a new key.
+        # Translator dylibs (Homebrew glslang on a Mac) are added at run
+        # time from their LC_UUIDs (rsx_metal_backend.m, mc_on).
+        set(_xk_files
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.h")
+        set(_xk_dirs ${SPVC_LIBDIRS})
+        if(glslang_DIR)
+            get_filename_component(_xk_gdir "${glslang_DIR}/../.." ABSOLUTE)
+            list(APPEND _xk_dirs "${_xk_gdir}")
+        endif()
+        list(REMOVE_DUPLICATES _xk_dirs)
+        foreach(_d ${_xk_dirs})
+            file(GLOB _xk_libs "${_d}/libglslang*.a" "${_d}/libSPIRV*.a" "${_d}/libspirv-cross*.a")
+            list(APPEND _xk_files ${_xk_libs})
+        endforeach()
+        list(SORT _xk_files)
+        set(_xk_text "")
+        foreach(_f ${_xk_files})
+            file(REAL_PATH "${_f}" _rf)
+            file(SHA256 "${_f}" _h)
+            get_filename_component(_n "${_rf}" NAME)
+            string(APPEND _xk_text "${_n} ${_h}\n")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_f}")
+        endforeach()
+        string(SHA256 _xk "${_xk_text}")
+        string(SUBSTRING "${_xk}" 0 32 _xk)
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.cpp"
+            APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_MSL_XLAT_KEY="${_xk}")
+        list(LENGTH _xk_files _xk_n)
+        message(STATUS "  Shaders:      translator key ${_xk} (${_xk_n} files)")
         message(STATUS "  Shaders:      guest programs translated to MSL (glslang ${glslang_VERSION}, ${SPVC_LIBS})")
     else()
         message(STATUS "  Shaders:      glslang/spirv-cross not found; Metal backend stays fixed-function")

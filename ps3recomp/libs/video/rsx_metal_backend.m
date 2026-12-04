@@ -3644,8 +3644,12 @@ static void cst_add(int k, double t0, const char* what)
  * the render thread (Mac M1 Max: 200 programs, 2.7 s in the first 4 minutes,
  * up to 50 ms for one). Metal's own cache already makes the MSL compile
  * cheap (0.25 ms). This keeps the MSL text by the HLSL's hash, in a folder
- * named after this build's id (LC_UUID): a new build never reads an old
- * translation, and the other build folders are removed at start.
+ * named after the translator (see mc_on): a new translator never reads an
+ * old translation, a new build with the same translator keeps them (the
+ * first run of a new build translated every program on the frame clock
+ * again: iPhone 179 programs, 2.1 s). The other folders are removed at
+ * start, but for the newest one (prewarm). MSL_CACHE_XKEY=0: a folder per
+ * build (LC_UUID), as before.
  * On by default in the iOS/tvOS app and the Mac .app (Library/Caches);
  * a terminal run only with MSL_CACHE_DIR=<dir>. MSL_CACHE=0 off.
  * MSL_CACHE_VERIFY=1 (test): translate anyway and compare with the file. */
@@ -3669,6 +3673,19 @@ static void mc_rmtree_files(const char* dir)
     rmdir(dir);
 }
 
+/* 1 and the image's LC_UUID in `out`. */
+static int mc_image_uuid(const struct mach_header* mh, u8 out[16])
+{
+    const struct mach_header_64* h = (const struct mach_header_64*)mh;
+    if (!h || h->magic != MH_MAGIC_64) return 0;
+    const struct load_command* lc = (const struct load_command*)(h + 1);
+    for (u32 i = 0; i < h->ncmds; i++) {
+        if (lc->cmd == LC_UUID) { memcpy(out, ((const struct uuid_command*)lc)->uuid, 16); return 1; }
+        lc = (const struct load_command*)((const u8*)lc + lc->cmdsize);
+    }
+    return 0;
+}
+
 static int mc_on(void)
 {
     if (s_mc_on >= 0) return s_mc_on;
@@ -3688,17 +3705,33 @@ static int mc_on(void)
         if (!c) return 0;
         snprintf(base, sizeof base, "%s/%s/msl-cache", c.fileSystemRepresentation, bid.UTF8String);
     }
-    u8 uuid[16] = {0};
-    const struct mach_header_64* h = (const struct mach_header_64*)_dyld_get_image_header(0);
-    if (h && h->magic == MH_MAGIC_64) {
-        const struct load_command* lc = (const struct load_command*)(h + 1);
-        for (u32 i = 0; i < h->ncmds; i++) {
-            if (lc->cmd == LC_UUID) { memcpy(uuid, ((const struct uuid_command*)lc)->uuid, 16); break; }
-            lc = (const struct load_command*)((const u8*)lc + lc->cmdsize);
+    /* The folder: the translator's key (rsx_hlsl_to_msl_key: its source and
+     * static libraries) plus the LC_UUID of any translator dylib (Homebrew
+     * glslang / SPIRV-Tools on a Mac), so a new build of anything else keeps
+     * the cached MSL. Without a key, or with MSL_CACHE_XKEY=0, this build's
+     * LC_UUID (every new build starts empty). */
+    char id[40];
+    const char* xk = rsx_hlsl_to_msl_key();
+    const char* xe = getenv("MSL_CACHE_XKEY");
+    unsigned ndyl = 0;
+    const int xkey = xk && *xk && !(xe && *xe == '0');
+    if (xkey) {
+        u64 hk = fnv1a64(xk, (u32)strlen(xk), 1469598103934665603ull);
+        const u32 nimg = _dyld_image_count();
+        for (u32 i = 1; i < nimg; i++) {
+            const char* nm = _dyld_get_image_name(i);
+            if (!nm || !(strstr(nm, "glslang") || strstr(nm, "SPIRV") || strstr(nm, "spirv-cross"))) continue;
+            u8 du[16];
+            if (!mc_image_uuid(_dyld_get_image_header(i), du)) continue;
+            hk = fnv1a64(du, 16, hk);
+            ndyl++;
         }
+        snprintf(id, sizeof id, "x%016llx", (unsigned long long)hk);
+    } else {
+        u8 uuid[16] = {0};
+        mc_image_uuid(_dyld_get_image_header(0), uuid);
+        for (int i = 0; i < 16; i++) snprintf(id + i * 2, 3, "%02x", uuid[i]);
     }
-    char id[33];
-    for (int i = 0; i < 16; i++) snprintf(id + i * 2, 3, "%02x", uuid[i]);
     [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:base]
                               withIntermediateDirectories:YES attributes:nil error:nil];
     DIR* dir = opendir(base);
@@ -3729,7 +3762,11 @@ static int mc_on(void)
     snprintf(s_mc_dir, sizeof s_mc_dir, "%s/%s", base, id);
     mkdir(s_mc_dir, 0755);
     s_mc_on = 1;
-    fprintf(stderr, "[msl-cache] %s%s\n", s_mc_dir, s_mc_verify ? " (verify)" : "");
+    if (xkey)
+        fprintf(stderr, "[msl-cache] %s%s (translator key %.12s, %u dylibs)\n", s_mc_dir,
+                s_mc_verify ? " (verify)" : "", xk, ndyl);
+    else
+        fprintf(stderr, "[msl-cache] %s%s (this build only)\n", s_mc_dir, s_mc_verify ? " (verify)" : "");
     return 1;
 }
 
