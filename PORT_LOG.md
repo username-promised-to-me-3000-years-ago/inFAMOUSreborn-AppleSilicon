@@ -167,6 +167,33 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-04 (evening) — SPU float mode in one FPCR write (FPCR1); one clock read less per SPURS pass
+
+- **Cause 1:** `spu_run_with_halt` set the SPU float mode with sse2neon
+  `_mm_getcsr` / `_mm_setcsr`: `fegetround` + FPCR read, then `fesetround`
+  (libm, FPCR write) + a second FPCR write for FZ, and the same again on exit.
+  FPCR writes stall the FP pipe. `fesetround` was 1.6 % of "spurs kernel 0/1"
+  (`runs/20261204-151338-mac-tlv2`).
+- **Fix 1:** Apple arm64: read FPCR once, OR in `0x01C00000` (RMode = toward
+  zero, FZ), write only if it differs; on exit restore only if it changed.
+  Same mode as before. `SPU_FPCR1=0` = sse2neon path, `SPU_FPCR1_PHASE=0|1`
+  for in-run A/B. Logs `[spu] FPCR1 ...` once.
+- **Cause 2:** the SPURS kernel loop read the clock at the end of every pass
+  (`t_pass0`), used only by telemetry. The launcher sets `PS3_TELEM=0`.
+- **Fix 2:** Apple: that read only when telemetry is on.
+- **Mac profile** (`runs/20261204-154726-mac-fpcr1b`): `fesetround` gone from
+  kernel 0/1. The run reached another game state than the tlv2 run (kernel 0/1
+  ran jobs, not idle passes; flips/s 45–55 vs 23–49), so shares are not
+  comparable. The Mac "static scene" differs run to run: Mac A/B and Mac
+  profiles of one build vs another are not reliable. Only the iPad ABBA counts.
+- Save/load on the Mac (build-mac-ss, `runs/20261204-155428-fpcr1-ss`): works.
+  Toolkit tests pass.
+- Audio SPURS (kernel 0/1) facts: single part; on the Mac it spins (v140 audio
+  kernel HOT, no nap). On iOS (lean mode) ~27 % CPU.
+- New tool: `$WORK_DIR/tools/appcallers.py <tp.xml> <thread> <bin> <leaf> [N]`:
+  first app frame above a system leaf (like `tlvcallers.py`, any leaf).
+- iPad A/B pending (iPad unavailable): `ios_phase.sh fpcr1 SPU_FPCR1_PHASE=1`.
+
 ## 2026-12-04 (evening) — SPU thread-locals round 2 (TLV2)
 
 - **Cause:** on Darwin every `__thread` access is a `_tlv_get_addr` call, and clang
