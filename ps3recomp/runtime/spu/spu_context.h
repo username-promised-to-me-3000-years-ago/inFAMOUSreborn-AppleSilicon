@@ -1080,6 +1080,28 @@ static inline __attribute__((always_inline)) void spu_tlc_fast(spu_context* ctx)
 #else
 #  define SPU_XFER(ctx, F) do { g_spu_trampoline_fn = (F); return; } while (0)
 #endif
+/* Apple (FPS): a transfer inside one region-merged function (ps3recomp/tools/spu_merge.py, spu_recomp_rm.c).
+ * The region's code writes
+ *     if (SPU_HOP_LOCAL(ctx, 0xXu)) goto loc_m<X>;   { ctx->pc = X; SPU_XFER(ctx, F); }
+ * 1 = the SPU_XFER fast-path test passed and its per-hop work is done (pc, steps, the LS-0 job-end check,
+ * pc note): the code jumps to the target's copy in the same function with its registers still in locals.
+ * 0 = the old transfer runs (trampoline). The targets are never LS 0, so the job-end check cannot fire here. */
+#if defined(SPU_HOP_GATE)
+static inline __attribute__((always_inline)) int spu_hop_local(spu_context* ctx, uint32_t pc)
+{
+    if (__builtin_expect(!(g_spu_hop_gate & 1), 1) &&
+        !(ctx->int_enable && (ctx->event_status & ctx->event_mask))) {
+        ctx->pc = pc;
+        spu_tlc_fast(ctx);
+        SPU_PCH_NOTE(ctx);
+        return 1;
+    }
+    return 0;
+}
+#  define SPU_HOP_LOCAL(ctx, pc) spu_hop_local((ctx), (pc))
+#else
+#  define SPU_HOP_LOCAL(ctx, pc) 0
+#endif
 /* Take a pending SPU interrupt (spu_drain.c): srr0 <- ctx->pc, int_enable <- 0,
  * decode the guest-planted branch at LS 0 into ctx->pc, and return the
  * dispatcher to run instead of the interrupted transfer. Returns `tf`

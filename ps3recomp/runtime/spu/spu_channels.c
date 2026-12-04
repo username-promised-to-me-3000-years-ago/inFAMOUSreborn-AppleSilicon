@@ -2139,17 +2139,24 @@ static uint32_t s_registry_count = 0;
 /* v95: the register-cached twins (spu_rc_map) are listed after the registry proper, so sampled
  * rc code is attributed to its own LS function too (built on first use; profiler init only). */
 static spu_fn spu_rc_map(spu_fn f);
+#if defined(__APPLE__)
+static spu_fn spu_rm_find(spu_fn f);
+#endif
 static void** s_rc_list_fn; static uint32_t* s_rc_list_ls; static uint32_t s_rc_list_n; static int s_rc_list_built;
 static void spu_rc_list_build(void)
 {
     if (s_rc_list_built) return;
     s_rc_list_built = 1;
-    s_rc_list_fn = (void**)malloc(sizeof(void*) * (s_registry_count + 1));
-    s_rc_list_ls = (uint32_t*)malloc(sizeof(uint32_t) * (s_registry_count + 1));
+    s_rc_list_fn = (void**)malloc(sizeof(void*) * (2 * s_registry_count + 1));
+    s_rc_list_ls = (uint32_t*)malloc(sizeof(uint32_t) * (2 * s_registry_count + 1));
     if (!s_rc_list_fn || !s_rc_list_ls) return;
     for (uint32_t i = 0; i < s_registry_count; i++) {
         spu_fn r = spu_rc_map(s_registry[i].fn);
         if (r && r != s_registry[i].fn) { s_rc_list_fn[s_rc_list_n] = (void*)r; s_rc_list_ls[s_rc_list_n++] = s_registry[i].addr; }
+#if defined(__APPLE__)
+        spu_fn m = spu_rm_find(s_registry[i].fn);   /* Apple: the rm twins too */
+        if (m) { s_rc_list_fn[s_rc_list_n] = (void*)m; s_rc_list_ls[s_rc_list_n++] = s_registry[i].addr; }
+#endif
     }
 }
 uint32_t spu_registry_size(void) { spu_rc_list_build(); return s_registry_count + s_rc_list_n; }
@@ -2292,6 +2299,67 @@ void spu_rc_add_pairs(const void* const* pairs, unsigned n)
 {
     if (s_rc_ntab < SPU_RC_MAXT) { s_rc_tab[s_rc_ntab] = pairs; s_rc_tabn[s_rc_ntab] = n; s_rc_ntab++; }
 }
+#if defined(__APPLE__)
+/* Apple (FPS): region-merged twins of the WWS job modules (ps3recomp/tools/spu_merge.py, spu_recomp_rm.c; CMake
+ * PORT_SPU_MERGE). Same contract as the rc twin -- ctx exact at every runtime call, transfer and return -- but a loop
+ * head's function also holds the pieces of its loop, so the loop keeps its registers in locals. Served instead of the
+ * rc twin when the rc twin is on and SPU_MERGE is not 0; SPU_MERGE_PHASE=0|1 = only in PS3_AB phases of that parity.
+ * Pieces without an rm twin (no rm TU for that image) keep their rc twin. */
+static const void* const* s_rm_tab[SPU_RC_MAXT];
+static unsigned s_rm_tabn[SPU_RC_MAXT];
+static unsigned s_rm_ntab;
+static const void** s_rm_hash;
+static uint32_t s_rm_mask;
+static unsigned long s_rm_npairs;
+static int s_rm_mode;                   /* 0 off, 1 on, 2 on in PS3_AB phases of parity s_rm_phase */
+static int s_rm_phase = -1;
+void spu_rm_add_pairs(const void* const* pairs, unsigned n)
+{
+    if (s_rm_ntab < SPU_RC_MAXT) { s_rm_tab[s_rm_ntab] = pairs; s_rm_tabn[s_rm_ntab] = n; s_rm_ntab++; }
+}
+static inline uint32_t spu_rc_slot(const void* f);
+static void spu_rm_build(void)
+{
+    unsigned long total = 0;
+    for (unsigned t = 0; t < s_rm_ntab; t++) total += s_rm_tabn[t];
+    uint32_t size = 1024; while (size < 2 * total) size <<= 1;
+    const void** h = (const void**)calloc((size_t)size * 2, sizeof(void*));
+    if (!h) return;
+    for (unsigned t = 0; t < s_rm_ntab; t++)
+        for (unsigned i = 0; i < s_rm_tabn[t]; i++) {
+            const void* k = s_rm_tab[t][2 * i]; const void* v = s_rm_tab[t][2 * i + 1];
+            if (!k || !v) continue;
+            uint32_t j = spu_rc_slot(k) & (size - 1);
+            while (h[2 * j] && h[2 * j] != k) j = (j + 1) & (size - 1);
+            h[2 * j] = k; h[2 * j + 1] = v;
+        }
+    s_rm_npairs = total;
+    s_rm_mask = size - 1;
+    s_rm_hash = h;
+}
+/* The rm twin of an ORIGINAL lifted function, or 0. */
+static spu_fn spu_rm_find(spu_fn f)
+{
+    if (!f || !s_rm_hash) return 0;
+    uint32_t j = spu_rc_slot((const void*)f) & s_rm_mask;
+    for (;;) {
+        const void* k = s_rm_hash[2 * j];
+        if (!k) return 0;
+        if (k == (const void*)f) return (spu_fn)s_rm_hash[2 * j + 1];
+        j = (j + 1) & s_rm_mask;
+    }
+}
+static inline int spu_rm_now(void)
+{
+    if (__builtin_expect(s_rm_mode == 1, 1)) return 1;
+    return s_rm_mode == 2 && (g_ab_phase & 1) == s_rm_phase;
+}
+/* Lookup-cache tag: bit 0 = rc twin served, bit 1 = rm twin served. */
+#  define SPU_RC_TAG() ({ int _t = (s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active(); \
+                          (_t && s_rm_mode) ? (_t | (spu_rm_now() << 1)) : _t; })
+#else
+#  define SPU_RC_TAG() ((s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active())
+#endif
 static inline uint32_t spu_rc_slot(const void* f)
 {
     uint64_t x = (uint64_t)(uintptr_t)f; x ^= x >> 29; x *= 0x9E3779B97F4A7C15ull;
@@ -2333,6 +2401,24 @@ static void spu_rc_init(void)
         s_rc_mode = mode;
         fprintf(stderr, "[SPU] v95 register-cached lifted SPU code: %s (%lu fn pairs from %u images; SPU_REGCACHE=0 off, =ab A/B)\n",
                 mode == 0 ? "OFF" : mode == 1 ? "ON" : "A/B (even PS3_AB phases on)", s_rc_npairs, s_rc_ntab);
+#if defined(__APPLE__)
+        if (s_rm_ntab) {
+            const char* me = getenv("SPU_MERGE");
+            const char* mp = getenv("SPU_MERGE_PHASE");
+            int rm = (me && *me == '0') ? 0 : 1;
+            if (rm && mp && (*mp == '0' || *mp == '1')) {
+                const char* ab = getenv("PS3_AB");
+                if (ab && *ab && *ab != '0') { s_rm_phase = *mp - '0'; rm = 2; }
+            }
+            if (!mode) rm = 0;              /* the rm twin stands in for the rc twin only */
+            if (rm) spu_rm_build();
+            if (!s_rm_hash) rm = 0;
+            s_rm_mode = rm;
+            fprintf(stderr, "[SPU] region-merged job code (spu_merge.py): %s (%lu fn pairs from %u images; SPU_MERGE=0 off, SPU_MERGE_PHASE=0|1)\n",
+                    rm == 0 ? "OFF" : rm == 1 ? "ON" : s_rm_phase ? "on in odd PS3_AB phases" : "on in even PS3_AB phases",
+                    s_rm_npairs, s_rm_ntab);
+        }
+#endif
         fflush(stderr);
         __atomic_store_n(&s_rc_state, 2, __ATOMIC_RELEASE);
     } else {
@@ -2378,7 +2464,18 @@ static spu_fn spu_rc_map(spu_fn f)
         j = (j + 1) & s_rc_mask;
     }
 }
+#if defined(__APPLE__)
+/* The twin to serve for tag t (SPU_RC_TAG): rm when bit 1 and the function has one, else rc. */
+static inline spu_fn spu_rc_map_tag(spu_fn f, int t)
+{
+    if (t & 2) { spu_fn m = spu_rm_find(f); if (m) return m; }
+    return spu_rc_map(f);
+}
+spu_fn spu_rc_select(spu_fn f) { const int t = SPU_RC_TAG(); return t ? spu_rc_map_tag(f, t) : f; }
+#else
+#  define spu_rc_map_tag(f, t) spu_rc_map(f)
 spu_fn spu_rc_select(spu_fn f) { return spu_rc_active() ? spu_rc_map(f) : f; }
+#endif
 
 /* v28b (FPS): per-thread direct-mapped cache in front of the registry chain walk.
  * The 21 WWS job modules all lift at LS 0x4000+, so chains at those addresses hold
@@ -2403,8 +2500,8 @@ spu_fn spu_lookup(uint32_t addr, int image_id)
 {
     static int s_on = -1;
     if (s_on < 0) { const char* e = getenv("SPU_LOOKUP_CACHE"); s_on = (e && *e == '0') ? 0 : 1; }
-    const int rc = (s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active();   /* v95: serve the register-cached twin (v183: inline common case) */
-    if (!s_on) { spu_fn f0 = spu_lookup_slow(addr, image_id); return rc ? spu_rc_map(f0) : f0; }
+    const int rc = SPU_RC_TAG();   /* v95: serve the register-cached twin (v183: inline common case; Apple: bit 1 = rm twin) */
+    if (!s_on) { spu_fn f0 = spu_lookup_slow(addr, image_id); return rc ? spu_rc_map_tag(f0, rc) : f0; }
     uint32_t k = ((addr >> 2) ^ ((uint32_t)image_id * 0x9E3779B1u)) & (SPU_LK_N - 1);
     const uint32_t gen = g_spu_fn_reg_gen;
     spu_lk_ent* const lkt = spu_lk_tab();
@@ -2412,7 +2509,7 @@ spu_fn spu_lookup(uint32_t addr, int image_id)
         (lkt[k].fn || lkt[k].gen == gen))
         return lkt[k].fn;
     spu_fn f = spu_lookup_slow(addr, image_id);
-    if (f && rc) f = spu_rc_map(f);
+    if (f && rc) f = spu_rc_map_tag(f, rc);
     lkt[k].addr = addr; lkt[k].img = image_id; lkt[k].fn = f; lkt[k].rc = rc;
     lkt[k].gen = gen; lkt[k].valid = 1;
     return f;
@@ -2532,7 +2629,11 @@ void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*))
     for (unsigned i = 0; i < s_stack_reset_count; ++i)
         if (ctx->pc == s_stack_reset[i].entry &&
             (fn == spu_lookup_slow(ctx->pc, s_stack_reset[i].image_id) ||          /* v95: either copy */
-             fn == spu_rc_map(spu_lookup_slow(ctx->pc, s_stack_reset[i].image_id)))) {
+             fn == spu_rc_map(spu_lookup_slow(ctx->pc, s_stack_reset[i].image_id))
+#if defined(__APPLE__)
+             || (s_rm_hash && fn == spu_rm_find(spu_lookup_slow(ctx->pc, s_stack_reset[i].image_id)))
+#endif
+             )) {
             g_spu_trampoline_fn = 0;
             spu_halt_jump(2);
         }
@@ -3607,7 +3708,7 @@ spu_fn spu_ib_lean_resolve(spu_context* ctx)
         return NULL;
     spu_wws_job_refresh_ovl_fast(ctx, pc);
     const int img = ctx->image_id, ovl = ctx->resident_ovl;
-    const int rc = (s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active();
+    const int rc = SPU_RC_TAG();
     const uint32_t gen = g_spu_fn_reg_gen;
     const uint32_t k = ((pc >> 2) ^ ((uint32_t)img * 0x9E3779B1u) ^ ((uint32_t)ovl * 0x85EBCA6Bu)) & (SPU_IB_N - 1);
     spu_ib_ent* const ibt = spu_ib_tab();
@@ -3640,7 +3741,7 @@ void spu_indirect_branch(spu_context* ctx)
               ctx->resident_code[2].image_id | ctx->resident_code[3].image_id)) {
             spu_wws_job_refresh_ovl_fast(ctx, pc);   /* v183 (same image/pc gate inside) */
             const int img = ctx->image_id, ovl = ctx->resident_ovl;
-            const int rc = (s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active();   /* v183: inline common case */
+            const int rc = SPU_RC_TAG();   /* v183: inline common case */
             const uint32_t gen = g_spu_fn_reg_gen;
             const uint32_t k = ((pc >> 2) ^ ((uint32_t)img * 0x9E3779B1u) ^ ((uint32_t)ovl * 0x85EBCA6Bu)) & (SPU_IB_N - 1);
             spu_fn fn;

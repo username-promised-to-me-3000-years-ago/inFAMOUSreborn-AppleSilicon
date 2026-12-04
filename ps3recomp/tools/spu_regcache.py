@@ -59,6 +59,8 @@ def loc(s): return GPR.sub(lambda m: 'r' + m.group(1), s)
 
 LABEL = re.compile(r'^\s*(loc_[0-9A-Fa-f]+):\s*$')
 GOTO = re.compile(r'^\s*(?:if \((.*)\) )?goto (loc_[0-9A-Fa-f]+);\s*$')
+# spu_merge.py (Apple): write back the dirty registers here, keep the locals (no reload). Never in the plain rc twin.
+FLUSH = re.compile(r'^\s*SPU_RC_FLUSH;\s*$')
 
 def xform_func(body, dirty=True):
     """v95: as v94, but each spill writes back only the registers that MAY be dirty at that point
@@ -68,6 +70,7 @@ def xform_func(body, dirty=True):
     only remove stores that write back the value ctx already holds."""
     kinds = []          # (kind, payload)
     for s in body:
+        if FLUSH.match(s): kinds.append(('f', s)); continue
         if not s.strip() or is_pure(s):
             m = GOTO.match(s)
             kinds.append(('g', (s, m.group(2), m.group(1) is not None)) if m else ('p', s)); continue
@@ -111,7 +114,7 @@ def xform_func(body, dirty=True):
         if i >= n: continue
         k, v = kinds[i]; d = din[i]
         if k == 'p': out = d | frozenset(int(x) for x in ASSIGN.findall(v))
-        elif k == 'x': out = frozenset()
+        elif k in ('x', 'f'): out = frozenset()
         else: out = d          # 'g' (reads only), 'if' (taken path reloads all or returns)
         for j in succ[i]:
             if din[j] is None: din[j] = out; work.append(j)
@@ -142,6 +145,7 @@ def xform_func(body, dirty=True):
             elif k == 'g': new = ud[i][0] | lo
             elif k == 'if':
                 new = set(int(x) for x in GPR.findall(v[1])) | dset(i) | lo
+            elif k == 'f': new = dset(i) | lo
             else: new = dset(i)
             if new != lin[i]: lin[i] = new; changed = True
     def reload_of(i):
@@ -157,6 +161,9 @@ def xform_func(body, dirty=True):
     for i, (k, v) in enumerate(kinds):
         if k == 'p': out.append(loc(v))
         elif k == 'g': out.append(loc(v[0]))
+        elif k == 'f':
+            sp = spill_of(i)
+            if sp: out.append(v[:len(v) - len(v.lstrip())] + sp)
         elif k == 'if':
             ind, c, b = v
             sp = spill_of(i)

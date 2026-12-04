@@ -552,6 +552,39 @@ if(PORT_ENABLE_SPU)
         list(LENGTH _spu_rc _spu_rc_n)
         list(APPEND SPU_LIFTED ${_spu_rc})
         message(STATUS "Lifted SPU:      + ${_spu_rc_n} register-cached twin(s) (PORT_SPU_REGCACHE=ON)")
+        # Apple (FPS): PORT_SPU_MERGE (default ON; only with PORT_SPU_REGCACHE). Region-merged twins of the WWS job
+        # modules: ps3recomp/tools/spu_merge.py writes spu/<jobmod>/spu_recomp_rm.c from spu_recomp.c at build time
+        # (git-ignored, like the rc twins). A loop head's function also holds the pieces of its loop, so the loop keeps
+        # its SPU registers in locals. The runtime serves them in place of the rc twins: SPU_MERGE=0 = rc twins,
+        # SPU_MERGE_PHASE=0|1 = in PS3_AB phases of that parity. OFF = not generated, not built.
+        if(APPLE)
+            option(PORT_SPU_MERGE "Apple: region-merged twins of the lifted SPU job modules (spu_merge.py)" ON)
+            # test: extra spu_merge.py arguments, e.g. "--chains" (stage 2: straight-line chains merge too)
+            set(PORT_SPU_MERGE_ARGS "" CACHE STRING "Apple test: extra spu_merge.py arguments (e.g. --chains)")
+            if(PORT_SPU_MERGE)
+                find_package(Python3 COMPONENTS Interpreter REQUIRED)
+                separate_arguments(_margs UNIX_COMMAND "${PORT_SPU_MERGE_ARGS}")
+                set(_mtools "")
+                foreach(_t IN ITEMS spu_merge.py spu_regcache.py spu_ibfast.py spu_v200.py)
+                    list(APPEND _mtools "${PS3RECOMP_DIR}/tools/${_t}")
+                endforeach()
+                set(_spu_rm "")
+                foreach(_f IN LISTS SPU_LIFTED)
+                    if(_f MATCHES "/(jobmod_[^/]+)/spu_recomp\\.c$")
+                        set(_jm "${CMAKE_MATCH_1}")
+                        get_filename_component(_d "${_f}" DIRECTORY)
+                        add_custom_command(OUTPUT "${_d}/spu_recomp_rm.c"
+                            COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/spu_merge.py" "${_d}" ${_margs}
+                            DEPENDS "${_f}" ${_mtools}
+                            COMMENT "spu_merge.py ${_jm}" VERBATIM)
+                        list(APPEND _spu_rm "${_d}/spu_recomp_rm.c")
+                    endif()
+                endforeach()
+                list(LENGTH _spu_rm _spu_rm_n)
+                list(APPEND SPU_LIFTED ${_spu_rm})
+                message(STATUS "Lifted SPU:      + ${_spu_rm_n} region-merged twin(s) (PORT_SPU_MERGE=ON ${PORT_SPU_MERGE_ARGS})")
+            endif()
+        endif()
     endif()
     if(SPU_LIFTED)
         list(LENGTH SPU_LIFTED SPU_IMAGE_COUNT)
@@ -663,7 +696,7 @@ if(SPU_SOURCES)
         # v177: the lifted WWS job modules (post-processed by ps3recomp/tools/spu_ibfast.py) build with -w --
         # clang-cl's -Wall is -Weverything and the generated code's warnings were ~800 MB of build_rc.log.
         foreach(_f IN LISTS SPU_SOURCES)
-            if(_f MATCHES "/jobmod_[^/]+/spu_recomp_rc\\.c$")
+            if(_f MATCHES "/jobmod_[^/]+/spu_recomp_r[cm]\\.c$")
                 get_source_file_property(_o "${_f}" COMPILE_OPTIONS)
                 set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o};-w")
             endif()
