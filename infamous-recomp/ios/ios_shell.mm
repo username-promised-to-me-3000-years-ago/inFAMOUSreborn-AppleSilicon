@@ -835,6 +835,13 @@ int main(int argc, char* argv[])
         fprintf(stderr, "[ios] low power mode %d, thermal %ld\n", (int)pi.lowPowerModeEnabled, (long)pi.thermalState);
 
         port_gfx_apply_env();   /* the Settings app's Graphics choices, before launch.env */
+#if TARGET_OS_TV
+        /* Apple TV caps an app near 2 GB (iPad runs used ~1.85 GB). A smaller geometry memo
+         * (256 -> 96 MB) and stage ring (64 -> 32 MB) cut ~285 MB on the iPad at the same
+         * speed and memo hit rate (PORT_LOG 12-04). A value already set wins. */
+        setenv("PS3RECOMP_ENGINE_GEO_MB", "96", 0);
+        setenv("PS3RECOMP_METAL_STAGE_MB", "32", 0);
+#endif
         load_launch_env();
 
         /* INFAMOUS_DATA_DIR (testing): keep the game folder there instead of
