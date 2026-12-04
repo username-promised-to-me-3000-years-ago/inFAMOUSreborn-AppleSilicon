@@ -2258,6 +2258,11 @@ static u8 s_eng_obj_retired[ENG_MAX_OBJECTS];
 #define ENG_FLIGHT 8u
 static u32 s_eng_obj_use[ENG_MAX_OBJECTS];
 static u8  s_eng_obj_bc[ENG_MAX_OBJECTS];   /* 1-3: a BC1-3 texture held as RGBA8 (bc_decode_needed) */
+/* The X32_Stencil8 view of a depth object, made on its first depth-as-colour
+ * resolve (ENC_THREAD) and kept until the slot is dropped (eng_obj_drop_tex runs
+ * only after the encoder is past every batch that names it). NFS port:
+ * metal-stencil-view. PS3RECOMP_METAL_SV_CACHE=0: a new view each resolve. */
+static id<MTLTexture> s_eng_stencil_view[ENG_MAX_OBJECTS];
 static u32 s_eng_serial = 1;              /* the commit being recorded */
 static _Atomic u32 s_eng_done_serial;     /* last commit known finished */
 static id<MTLCommandBuffer> s_eng_flight_cb[ENG_FLIGHT];
@@ -2774,6 +2779,7 @@ static void eng_obj_drop_tex(u32 i)
         }
     }
     s_eng_obj_pool[i] = 0;
+    s_eng_stencil_view[i] = nil;
     s_eng_obj[i] = nil;
 }
 
@@ -3007,7 +3013,7 @@ static void eng_shutdown(void* user)
         for (u32 i = 0; i < ENG_STAGE_RING; i++) s_eng_ring[i].last_serial = 0;
         s_eng_obj_retired_n = 0;
     }
-    for (u32 i = 0; i < s_eng_obj_count; i++) s_eng_obj[i] = nil;
+    for (u32 i = 0; i < s_eng_obj_count; i++) { s_eng_obj[i] = nil; s_eng_stencil_view[i] = nil; }
     memset(s_eng_obj_pool, 0, sizeof s_eng_obj_pool);
     while (s_pool_n) eng_pool_drop_at(s_pool_n - 1u);
     for (u32 i = 0; i < s_eng_pipe_count; i++) {
@@ -4350,6 +4356,20 @@ static void eng_pass_dump(const EngRecord* recs, u32 first, u32 end, u32 pass,
     fprintf(stderr, "%s\n", b);
 }
 
+/* ENC_THREAD, with a live handle eng_obj_enc just resolved. */
+static id<MTLTexture> eng_stencil_view(u32 depth, id<MTLTexture> source)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_METAL_SV_CACHE"); on = !(e && *e == '0'); }
+    if (!on) return [source newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+    id<MTLTexture> v = s_eng_stencil_view[depth - 1];
+    if (!v || [v parentTexture] != source) {
+        v = [source newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+        s_eng_stencil_view[depth - 1] = v;
+    }
+    return v;
+}
+
 static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage,
                                const EngRecord* recs, u32 count, id<MTLTexture> zfb)
 {
@@ -4382,8 +4402,7 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage,
             id<MTLTexture> dst = eng_obj_enc(r->resolve_dst);
             id<MTLRenderPipelineState> pso = r->resolve_color ? s_eng_zcolor_pso : s_eng_depth_pso;
             if (!src || !dst || !pso) continue;
-            id<MTLTexture> sv = r->resolve_color
-                ? [src newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : nil;
+            id<MTLTexture> sv = r->resolve_color ? eng_stencil_view(r->depth, src) : nil;
             if (r->resolve_color && !sv) continue;
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture     = dst;
