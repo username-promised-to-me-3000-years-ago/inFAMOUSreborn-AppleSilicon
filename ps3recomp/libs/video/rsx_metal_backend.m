@@ -2275,6 +2275,13 @@ static u8 s_eng_obj_retired[ENG_MAX_OBJECTS];
  * first. Commits on the one queue finish in order. */
 #define ENG_FLIGHT 8u
 static u32 s_eng_obj_use[ENG_MAX_OBJECTS];
+/* RT_POOL / RT_FRESH_STATS: 1 = a new colour target nothing has written yet,
+ * 2 = the same taken from the texture pool (it holds an older target's pixels).
+ * Cleared by the first pass that stores into it. */
+static u8  s_eng_obj_fresh[ENG_MAX_OBJECTS];
+static int s_rt_fresh_stats = -1;
+static u64 s_rtf_made[3], s_rtf_load[3], s_rtf_samp[3], s_rtf_copy[3], s_rtf_cpu[3],
+           s_rtf_present[3], s_rtf_zero;
 static u8  s_eng_obj_bc[ENG_MAX_OBJECTS];   /* 1-3: a BC1-3 texture held as RGBA8 (bc_decode_needed) */
 /* The X32_Stencil8 view of a depth object, made on its first depth-as-colour
  * resolve (ENC_THREAD) and kept until the slot is dropped (eng_obj_drop_tex runs
@@ -2707,6 +2714,7 @@ static u32 eng_obj_add(id<MTLTexture> t)
     }
     s_eng_obj[slot] = t;
     s_eng_obj_use[slot] = 0;
+    s_eng_obj_fresh[slot] = 0;
     s_eng_view_parent[slot] = 0;
     s_eng_obj_born[slot] = s_eng_serial;
     s_eng_obj_bc[slot] = 0;
@@ -2767,6 +2775,27 @@ static void eng_obj_wait_idle(u32 handle)
     }
 }
 
+/* RSX thread trim 3 switches (Apple, Metal encode). NAME=0 is the old path,
+ * NAME=1 the new one; with neither, `def` (all three on since the iPad A/B
+ * of 12-04: +0.37 +- 0.11 fps paired). NAME_PHASE=0|1 (A/B test): on only
+ * in PS3_AB phases of that parity. Read where each takes effect: per bind for
+ * FCB_DEDUP, once per render encoder for the encode switches. */
+extern volatile int g_ab_phase;
+typedef struct { const char* name; int on, ph; } EngSw;
+static int eng_sw(EngSw* s, int def)
+{
+    if (__builtin_expect(s->on == -2, 0)) {
+        char pn[64];
+        snprintf(pn, sizeof pn, "%s_PHASE", s->name);
+        const char* e = getenv(s->name);
+        const char* p = getenv(pn);
+        s->ph = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+        s->on = (s->ph >= 0) ? 1 : (e && *e) ? (*e != '0') : def;
+        fprintf(stderr, "[rsx metal] %s %s%s\n", s->name, s->on ? "on" : "off",
+                s->ph < 0 ? "" : (s->ph ? " (odd A/B phases)" : " (even A/B phases)"));
+    }
+    return s->on && (s->ph < 0 || (g_ab_phase & 1) == s->ph);
+}
 /* Texture pool. Depth snapshots, depth colour copies and feedback copies are
  * made and dropped many times a frame; each was a new Metal texture (AGX
  * texture init ~3% of the RSX thread) and a dealloc. The GPU writes all of
@@ -2913,6 +2942,17 @@ static void eng_pool_tick(void)
         s_view_identity = s_view_live = s_view_pooled = s_view_new = 0;
     }
     s_pool_frame++;
+    if (s_rt_fresh_stats > 0 && s_pool_frame % 600u == 0)
+        fprintf(stderr, "[rtfresh] f%u made %llu new %llu pooled; read before written (new/pooled):"
+                        " load %llu/%llu sample %llu/%llu copy %llu/%llu cpu %llu/%llu present %llu/%llu;"
+                        " pooled loads cleared %llu\n", s_pool_frame,
+                (unsigned long long)s_rtf_made[1], (unsigned long long)s_rtf_made[2],
+                (unsigned long long)s_rtf_load[1], (unsigned long long)s_rtf_load[2],
+                (unsigned long long)s_rtf_samp[1], (unsigned long long)s_rtf_samp[2],
+                (unsigned long long)s_rtf_copy[1], (unsigned long long)s_rtf_copy[2],
+                (unsigned long long)s_rtf_cpu[1], (unsigned long long)s_rtf_cpu[2],
+                (unsigned long long)s_rtf_present[1], (unsigned long long)s_rtf_present[2],
+                (unsigned long long)s_rtf_zero);
     for (u32 k = 0; k < s_pool_n;) {
         if (s_pool_frame - s_pool_frame_at[k] > ENG_POOL_FRAMES) eng_pool_drop_at(k);
         else k++;
@@ -3285,11 +3325,36 @@ static u32 eng_format_bytes(MTLPixelFormat f)
     }
 }
 
+/* RT_POOL (Apple): the engine makes a new colour target whenever a surface
+ * address changes size; inFamous does that 9 times a frame (1280x720 <->
+ * 1280x180, 320x180, 256x256, 512x288 at four addresses), each a new Metal
+ * texture (AGX texture init) and a dealloc. With it on, a colour target with no
+ * CPU seed comes from the texture pool and goes back there when released, under
+ * the pool's rules (taken only once the last commit that read it has finished).
+ * A new Metal texture's contents are undefined; a pooled one holds an older
+ * target's pixels, so the first pass that loads a pooled one clears it to 0
+ * instead (RT_POOL_ZERO=0: load it). RT_FRESH_STATS=1 (test) counts reads of a
+ * colour target before anything wrote it (pass loads, samples, copies, CPU
+ * reads, presents) and logs [rtfresh] every 600 frames. Measured (Mac 270 s,
+ * iPad 210 s): every read before a write is a pass load; no sample, copy, CPU
+ * read or present of a pooled one. A new shared Metal texture reads as 0, so
+ * the clear keeps the output as before. On by default since the iPad A/B of
+ * 12-04 (+0.63 +- 0.11 fps paired, +1.1 %). RT_POOL=0 off, RT_POOL_PHASE=0|1 (A/B). */
+static EngSw s_sw_rt_pool = { "RT_POOL", -2, -1 };
+static int s_rt_pool_zero = -1;
+
 static u32 eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
                                    const void* seed, u32 seed_row_bytes)
 {
     (void)user;
     if (!s_dev || !w || !h) return 0;
+    if (__builtin_expect(s_rt_fresh_stats < 0, 0)) {
+        const char* e = getenv("RT_FRESH_STATS");
+        const char* z = getenv("RT_POOL_ZERO");
+        s_rt_fresh_stats = e && *e == '1';
+        s_rt_pool_zero = !(z && *z == '0');
+    }
+    const int seeded = seed && seed_row_bytes;
     MTLTextureDescriptor* td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:eng_pixel_format(fmt)
                                                            width:w height:h
@@ -3302,6 +3367,15 @@ static u32 eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     if (priv) {
         td.usage       = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
+    }
+    if (!seeded && eng_sw(&s_sw_rt_pool, 1) && eng_pool_on()) {
+        const u32 hits = s_pool_hit;
+        const u32 h2 = eng_pool_new(td);
+        if (!h2) return 0;
+        const u8 fr = s_pool_hit != hits ? 2 : 1;
+        s_eng_obj_fresh[h2 - 1] = fr;
+        s_rtf_made[fr]++;
+        return h2;
     }
     id<MTLTexture> t = [s_dev newTextureWithDescriptor:td];
     if (!t) return 0;
@@ -3324,7 +3398,9 @@ static u32 eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
         [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0
                withBytes:seed bytesPerRow:seed_row_bytes];
     }
-    return eng_obj_add(t);
+    const u32 h1 = eng_obj_add(t);
+    if (h1 && !seeded) { s_eng_obj_fresh[h1 - 1] = 1; s_rtf_made[1]++; }
+    return h1;
 }
 
 /* getBytes for any texture: a GPU-only one goes through a blit into a shared
@@ -4106,27 +4182,6 @@ static void eng_pipeline_release(void* user, u32 pipeline)
 
 /* ---- per-draw binding ---------------------------------------------------- */
 
-/* RSX thread trim 3 switches (Apple, Metal encode). NAME=0 is the old path,
- * NAME=1 the new one; with neither, `def` (all three on since the iPad A/B
- * of 12-04: +0.37 +- 0.11 fps paired). NAME_PHASE=0|1 (A/B test): on only
- * in PS3_AB phases of that parity. Read where each takes effect: per bind for
- * FCB_DEDUP, once per render encoder for the encode switches. */
-extern volatile int g_ab_phase;
-typedef struct { const char* name; int on, ph; } EngSw;
-static int eng_sw(EngSw* s, int def)
-{
-    if (__builtin_expect(s->on == -2, 0)) {
-        char pn[64];
-        snprintf(pn, sizeof pn, "%s_PHASE", s->name);
-        const char* e = getenv(s->name);
-        const char* p = getenv(pn);
-        s->ph = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
-        s->on = (s->ph >= 0) ? 1 : (e && *e) ? (*e != '0') : def;
-        fprintf(stderr, "[rsx metal] %s %s%s\n", s->name, s->on ? "on" : "off",
-                s->ph < 0 ? "" : (s->ph ? " (odd A/B phases)" : " (even A/B phases)"));
-    }
-    return s->on && (s->ph < 0 || (g_ab_phase & 1) == s->ph);
-}
 static EngSw s_sw_fcb      = { "FCB_DEDUP", -2, -1 };
 static EngSw s_sw_tex_same = { "ENC_TEX_SAME", -2, -1 };
 static EngSw s_sw_vb_base  = { "ENC_VB_BASE", -2, -1 };
@@ -4572,10 +4627,23 @@ static inline const void* eng_obj_enc_raw(u32 handle)
  * it is given. Strong locals cost a retain and a release per texture and
  * sampler slot per draw -- ~80 atomic calls a draw, ~5-7% of the iPad RSX
  * thread -- even when the state filter then sets nothing. */
+/* RT_FRESH_STATS: a draw binds a colour target (or a view of one) nothing has written yet. */
+static void eng_rtf_draw(const EngRecord* r)
+{
+    const u32 n = __atomic_load_n(&s_eng_obj_count, __ATOMIC_RELAXED);
+    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES + RSX_BE_MAX_VERTEX_TEXTURES; u++) {
+        u32 h = u < RSX_BE_MAX_TEXTURES ? r->tex[u] : r->vtex[u - RSX_BE_MAX_TEXTURES];
+        if (!h || h > n) continue;
+        if (s_eng_view_parent[h - 1]) h = s_eng_view_parent[h - 1];
+        if (s_eng_obj_fresh[h - 1]) s_rtf_samp[s_eng_obj_fresh[h - 1]]++;
+    }
+}
+
 static void eng_encode_draw(__unsafe_unretained id<MTLRenderCommandEncoder> enc,
                             const EngRecord* r,
                             __unsafe_unretained id<MTLBuffer> stage, EngEncState* st)
 {
+    if (__builtin_expect(s_rt_fresh_stats > 0, 0)) eng_rtf_draw(r);
     if (!r->pipeline || r->pipeline > __atomic_load_n(&s_eng_pipe_count, __ATOMIC_RELAXED)) return;
     const EngPipeline* p = &s_eng_pipe[r->pipeline - 1];
     if (!p->pso) return;
@@ -4889,6 +4957,7 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage,
                 id<MTLTexture> src = eng_obj_enc(r->copy_src);
                 id<MTLTexture> dst = eng_obj_enc(r->resolve_dst);
                 if (!src || !dst) continue;
+                if (s_eng_obj_fresh[r->copy_src - 1]) s_rtf_copy[s_eng_obj_fresh[r->copy_src - 1]]++;
                 if (!b) b = [cb blitCommandEncoder];
                 if (!b) break;
                 if (pd) fprintf(stderr, "[pass] c=%u p=%u copy %u -> %u (%ux%u fmt %u)\n", s_pd_commit,
@@ -5040,8 +5109,18 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage,
                 rp.colorAttachments[k].clearColor =
                     MTLClearColorMake(cc_rgba[cleared][0], cc_rgba[cleared][1],
                                       cc_rgba[cleared][2], cc_rgba[cleared][3]);
+            } else if (s_eng_obj_fresh[rt[k] - 1] == 2 && s_rt_pool_zero) {
+                /* RT_POOL: a pooled target nothing has written yet holds an
+                 * older target's pixels, not a new texture's. */
+                rp.colorAttachments[k].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[k].clearColor = MTLClearColorMake(0, 0, 0, 0);
+                s_rtf_zero++;
             } else {
                 rp.colorAttachments[k].loadAction = MTLLoadActionLoad;
+            }
+            if (!ml && s_eng_obj_fresh[rt[k] - 1]) {
+                if (cleared < 0) s_rtf_load[s_eng_obj_fresh[rt[k] - 1]]++;
+                s_eng_obj_fresh[rt[k] - 1] = 0;
             }
         }
         if (zbuf) {
@@ -5836,6 +5915,7 @@ static void eng_present(void* user, u32 surface)
     eng_pool_tick();
     if (!src) { eng_encode_and_commit(nil); return; }
     eng_encode_and_commit(src);
+    if (s_eng_obj_fresh[surface - 1]) s_rtf_present[s_eng_obj_fresh[surface - 1]]++;
     eng_dump_frame(src);
 }
 
@@ -5846,6 +5926,7 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
     id<MTLTexture> t = eng_obj(surface);
     if (!t || !out || !out_pitch || !w || !h) return;
     if (x + w > [t width] || y + h > [t height]) return;
+    if (s_eng_obj_fresh[surface - 1]) s_rtf_cpu[s_eng_obj_fresh[surface - 1]]++;
     {   /* Presents may still be in flight: let the queue drain first. */
         eng_enc_drain();
         id<MTLCommandBuffer> fence = [s_queue commandBuffer];

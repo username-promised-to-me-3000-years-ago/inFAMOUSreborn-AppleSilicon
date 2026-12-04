@@ -809,6 +809,20 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
         return (slot < g.n_surfaces && g.surfaces[slot].handle) ? slot : ENG_INVALID;
 
     eng_surface* s = &g.surfaces[slot];
+#if defined(__APPLE__)
+    {   /* SURF_CHURN=1 (test): log every colour target made or remade (at most
+         * 400), with what the slot held before (frame, slot, address, old -> new). */
+        static int churn = -1; static u32 nlog;
+        if (churn < 0) { const char* e = getenv("SURF_CHURN"); churn = e && *e == '1'; }
+        if (churn && nlog < 400) {
+            nlog++;
+            fprintf(stderr, "[surfchurn] f%u slot %u %u:0x%08X %ux%u fmt %d (aw %u) <- %s %ux%u fmt %d (aw %u)%s\n",
+                    g.frames, slot, location, offset, want_w, want_h, (int)want_fmt, real_w,
+                    s->handle ? "was" : "new", s->handle ? s->w : 0u, s->handle ? s->h : 0u,
+                    s->handle ? (int)s->fmt : -1, s->handle ? s->aw : 0u, seed ? " seeded" : "");
+        }
+    }
+#endif
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
     if (s->feedback && g.be->texture_release) g.be->texture_release(g.be->user, s->feedback);
     s->location = location; s->offset = offset;
