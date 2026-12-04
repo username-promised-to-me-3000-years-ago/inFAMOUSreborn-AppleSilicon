@@ -3646,6 +3646,9 @@ static __attribute__((noinline)) int spu_ib_fast_init(void)   /* v183: keep its 
     { const char* f = getenv("SPU_IBF");   /* v177 in-module computed-branch dispatch (spu_ibf.h / tools/spu_ibfast.py) */
       g_spu_ibf = (on && !(f && *f == '0')) ? 1 : 0;
       fprintf(stderr, "[spu] v177 in-module computed-branch dispatch: %s (SPU_IBF=0 off)\n", g_spu_ibf ? "ON" : "off"); }
+#if defined(SPU_HOT_FAST) && !defined(SPU_IBF_MEMO_OLD)
+    { extern void spu_ibf_memo_init(void); spu_ibf_memo_init(); }
+#endif
 #if defined(__APPLE__)
     spu_hop_gate_sync();
 #endif
@@ -4712,10 +4715,40 @@ __attribute__((constructor)) static void spu_dp_fpcr_init(void)
             s_dp_fpcr_on && s_dp_fpcr_phase >= 0 ? (s_dp_fpcr_phase ? " in odd PS3_AB phases" : " in even PS3_AB phases") : "");
 }
 #endif
+#if defined(SPU_HOT_FAST) && !defined(SPU_IBF_MEMO_OLD)
+/* SPU_IBF_MEMO (spu_ibf.h): decided with the lean resolver (spu_ib_fast_init), before any IBF site runs. */
+static int s_ibf_memo_on = 1, s_ibf_memo_phase = -1;
+void spu_ibf_memo_init(void)
+{
+    const char* e = getenv("SPU_IBF_MEMO");
+    const char* p = getenv("SPU_IBF_MEMO_PHASE");
+    s_ibf_memo_on = !(e && *e == '0');
+    s_ibf_memo_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+    { const char* v = getenv("SPU_IBF_MEMO_VERIFY"); if (s_ibf_memo_on && v && *v == '1') s_ibf_memo_on = 2; }
+    g_spu_ibf_memo = (s_ibf_memo_phase < 0 || (g_ab_phase & 1) == s_ibf_memo_phase) ? s_ibf_memo_on : 0;
+    fprintf(stderr, "[spu] in-module branch memo in the hot block (SPU_IBF_MEMO): %s%s%s\n",
+            s_ibf_memo_on ? "on" : "off (SPU_IBF_MEMO=0)", s_ibf_memo_on == 2 ? ", verify" : "",
+            s_ibf_memo_on && s_ibf_memo_phase >= 0 ? (s_ibf_memo_phase ? " in odd PS3_AB phases" : " in even PS3_AB phases") : "");
+}
+static unsigned long long s_ibfm_chk, s_ibfm_diff;
+void spu_ibf_memo_check(uint32_t pc, void* memo_fn, void* find_fn)
+{
+    const unsigned long long n = __atomic_add_fetch(&s_ibfm_chk, 1, __ATOMIC_RELAXED);
+    if (memo_fn != find_fn) {
+        const unsigned long long d = __atomic_add_fetch(&s_ibfm_diff, 1, __ATOMIC_RELAXED);
+        if (d <= 8) fprintf(stderr, "[spu] SPU_IBF_MEMO_VERIFY differ: pc %05X memo %p find %p\n", pc, memo_fn, find_fn);
+    }
+    if ((n & ((1ull << 22) - 1)) == 0)
+        fprintf(stderr, "[spu] SPU_IBF_MEMO_VERIFY: %llu checked, %llu differ\n", n, __atomic_load_n(&s_ibfm_diff, __ATOMIC_RELAXED));
+}
+#endif
 void spu_cpu_trims_ab_phase(int phase)
 {
     (void)phase;
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(SPU_DP_FPCR_OLD)
     if (s_dp_fpcr_on && s_dp_fpcr_phase >= 0) g_spu_dp_fpcr = (phase & 1) == s_dp_fpcr_phase;
+#endif
+#if defined(SPU_HOT_FAST) && !defined(SPU_IBF_MEMO_OLD)
+    if (s_ibf_memo_on && s_ibf_memo_phase >= 0 && g_spu_ibf_memo >= 0) g_spu_ibf_memo = (phase & 1) == s_ibf_memo_phase ? s_ibf_memo_on : 0;
 #endif
 }

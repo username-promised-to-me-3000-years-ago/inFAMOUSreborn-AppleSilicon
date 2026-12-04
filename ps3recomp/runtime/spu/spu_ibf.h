@@ -41,8 +41,33 @@ static inline int spu_ibf_pc_ok(uint32_t pc)
 extern spu_ibf_fn spu_lookup(uint32_t addr, int image_id);   /* spu_channels.c (per-thread cached, rc-mapped) */
 /* v178: targets in the policy module's JobApi/runtime range [0x1000, 0x4000) (no special PCs there) resolve via
  * the image's cached lookup -- exactly the lean resolver's second step (the job overlay has nothing below 0x4000). */
+#if defined(SPU_HOT_FAST) && !defined(SPU_IBF_MEMO_OLD)
+/* Apple arm64 (SPU_IBF_MEMO, 12-04): the per-site cache is a per-thread array of the module (s_ibf_c[k], __thread
+ * for v187), so &cache is a _tlv_get_addr call at every site that resolves (Mac profile 12-04: the top TLV users
+ * after the PPU indirect call; iPad prof7 ~0.8 % of all samples). find() is a lookup in the module's static table:
+ * the same (module find, pc) always gives the same entry, and its cache slot only makes it faster. So the result
+ * is first looked up in a small per-thread memo in the SPU hot block (one inline TSD read), keyed by find and pc;
+ * a miss calls find with the old cache slot, as before, and keeps the answer (NULL too). SPU_IBF_MEMO=0 = old
+ * path, SPU_IBF_MEMO_PHASE=0|1 (spu_channels.c sets g_spu_ibf_memo), SPU_IBF_MEMO_VERIFY=1 checks every hit
+ * against find (logs "N checked, M differ"). -DSPU_IBF_MEMO_OLD = old code. */
+SPU_GATE int g_spu_ibf_memo = -1;   /* 1 on; 2 on + SPU_IBF_MEMO_VERIFY=1; 0 off; -1 not decided (off) */
+void spu_ibf_memo_check(uint32_t pc, void* memo_fn, void* find_fn);   /* spu_channels.c: counts + logs differs */
+#  define SPU_IBF_FIND(t, cache, find)                                                                     \
+    (__builtin_expect(g_spu_ibf_memo > 0, 1) ?                                                            \
+     ({ spu_ibf_memo_ent* const _me = &spu_hot()->ibfm[(((t) >> 2) ^ ((uint32_t)(uintptr_t)(find) >> 4)) &   \
+                                                      (SPU_IBF_MEMO_N - 1)];                              \
+        spu_ibf_fn _mf;                                                                                     \
+        if (__builtin_expect(_me->key == (const void*)(find) && _me->pc == (t), 1)) {                     \
+            _mf = _me->fn;                                                                                  \
+            if (__builtin_expect(g_spu_ibf_memo > 1, 0)) spu_ibf_memo_check((t), (void*)_mf, (void*)find((t), &(cache))); } \
+        else { _mf = find((t), &(cache)); _me->key = (const void*)(find); _me->pc = (t); _me->fn = _mf; }  \
+        _mf; }) :                                                                                           \
+     find((t), &(cache)))
+#else
+#  define SPU_IBF_FIND(t, cache, find) find((t), &(cache))
+#endif
 #define SPU_IBF_RESOLVE(ctx, t, cache, find)                                                               \
-    (((t) >= 0x1000u && (t) < 0x4000u) ? spu_lookup((t), (ctx)->image_id) : find((t), &(cache)))
+    (((t) >= 0x1000u && (t) < 0x4000u) ? spu_lookup((t), (ctx)->image_id) : SPU_IBF_FIND((t), cache, find))
 #define SPU_IBF_SITE(ctx, n, selfpc, selffn, cache, find)                                                   \
     { const uint32_t _ibt = (ctx)->gpr[n]._u32[0] & SPU_LS_MASK;                                            \
       if (SPU_IBF_COND(ctx)) {                                                                              \

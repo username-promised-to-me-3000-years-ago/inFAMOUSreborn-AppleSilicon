@@ -808,6 +808,10 @@ typedef struct spu_tlv2 {
     jmp_buf      halt_env;         /* s_spu_halt_env                                                       */
     uint64_t     halt_bjb[32] __attribute__((aligned(16)));   /* s_spu_halt_bjb (spu_fjbuf, spu_fastjmp.h) */
 } spu_tlv2;
+/* spu_ibf.h SPU_IBF_MEMO: per-thread memo of the in-module computed-branch lookup (find = the module's
+ * static ibf_find, which only reads the module's static table). Zeroed with the block: key NULL never matches. */
+#define SPU_IBF_MEMO_N 128
+typedef struct spu_ibf_memo_ent { const void* key; uint32_t pc; void (*fn)(spu_context*); } spu_ibf_memo_ent;
 typedef struct spu_hot_tls {
     void (*tramp)(spu_context*);
     int    irq_live_n;
@@ -825,6 +829,7 @@ typedef struct spu_hot_tls {
     void*        coh;              /* spu_coherency.c: t_coh_slots                              */
     void*        lln;              /* spu_coherency.c: t_ll_name (lock-line owner name)          */
     spu_tlv2     t2;               /* TLV round 2 (see spu_tlv2)                                */
+    spu_ibf_memo_ent ibfm[SPU_IBF_MEMO_N];   /* spu_ibf.h SPU_IBF_MEMO: (module find, pc) -> fn  */
 } spu_hot_tls;
 extern __thread spu_hot_tls g_spu_hot_tls;
 #  define SPU_HOT_TLS 1
