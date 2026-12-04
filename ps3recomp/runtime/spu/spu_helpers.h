@@ -666,8 +666,39 @@ static inline u128 spu_fcgt(u128 a, u128 b) { u128 r; a=spu_xfv(a); b=spu_xfv(b)
 #else
 #include <xmmintrin.h>
 #endif
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(SPU_DP_FPCR_OLD)
+/* Apple arm64 (SPU_DP_FPCR): sse2neon's _mm_getcsr/_mm_setcsr pair is fegetround + 2 FPCR reads, then
+ * fesetround (libm call: read + write) + read + write for FZ, and the same again at the end: ~2 % of the
+ * busiest SPURS kernel thread in the Mac profile of 12-04 (fesetround leaf, WWS job DP ops). Same bits:
+ * MXCSR & ~0xE040 = round to nearest (FPCR RMode 22-23 = 0) and FZ/DAZ off (FPCR FZ 24 = 0); the restore
+ * puts back the RMode and FZ the op found (sse2neon maps all four modes and FZ|DAZ <-> bit 24 one to one).
+ * Now one FPCR read, and a write in and out only when the bits differ. Other FPCR bits stay as they are,
+ * as before. SPU__DP_PIN fences the operands and results between the two writes (an FPCR write is inline
+ * asm, not a call, so the compiler could otherwise move the arithmetic across it). SPU_DP_FPCR=0 = sse2neon
+ * path; SPU_DP_FPCR_PHASE=0|1 = on only in PS3_AB phases of that parity (spu_channels.c sets the flag). */
+#  include <stdint.h>
+#  ifdef __cplusplus
+extern "C" {
+#  endif
+__attribute__((weak)) volatile int g_spu_dp_fpcr = 1;
+#  ifdef __cplusplus
+}
+#  endif
+#  define SPU__DP_BEGIN { unsigned _spu_dpc = 0; uint64_t _spu_f0 = 0, _spu_f1 = 0; const int _spu_dpf = g_spu_dp_fpcr; \
+    if (__builtin_expect(_spu_dpf != 0, 1)) { __asm__ __volatile__("mrs %0, fpcr" : "=r"(_spu_f0)); \
+        _spu_f1 = _spu_f0 & ~(uint64_t)0x01C00000u; \
+        if (_spu_f1 != _spu_f0) __asm__ __volatile__("msr fpcr, %0" : : "r"(_spu_f1)); } \
+    else { _spu_dpc = _mm_getcsr(); _mm_setcsr(_spu_dpc & ~0xE040u); }
+#  define SPU__DP_END \
+    if (__builtin_expect(_spu_dpf != 0, 1)) { if (_spu_f1 != _spu_f0) __asm__ __volatile__("msr fpcr, %0" : : "r"(_spu_f0)); } \
+    else _mm_setcsr(_spu_dpc); }
+static inline double spu__dp_pin(double x) { __asm__ __volatile__("" : "+w"(x)); return x; }
+#  define SPU__DP_PIN(x) spu__dp_pin(x)
+#else
 #define SPU__DP_BEGIN { unsigned _spu_dpc = _mm_getcsr(); _mm_setcsr(_spu_dpc & ~0xE040u);
 #define SPU__DP_END   _mm_setcsr(_spu_dpc); }
+#  define SPU__DP_PIN(x) (x)
+#endif
 static inline double spu__dget(u128 r, int i) {
     uint64_t u = ((uint64_t)r._u32[i*2] << 32) | r._u32[i*2+1];
     double d; memcpy(&d, &u, sizeof d); return d;
@@ -676,14 +707,14 @@ static inline void spu__dset(u128* r, int i, double d) {
     uint64_t u; memcpy(&u, &d, sizeof u);
     r->_u32[i*2] = (uint32_t)(u >> 32); r->_u32[i*2+1] = (uint32_t)u;
 }
-static inline u128 spu_dfa(u128 a, u128 b) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(a,i)+spu__dget(b,i)); SPU__DP_END return r; }
-static inline u128 spu_dfs(u128 a, u128 b) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(a,i)-spu__dget(b,i)); SPU__DP_END return r; }
-static inline u128 spu_dfm(u128 a, u128 b) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(a,i)*spu__dget(b,i)); SPU__DP_END return r; }
+static inline u128 spu_dfa(u128 a, u128 b) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, SPU__DP_PIN(SPU__DP_PIN(spu__dget(a,i))+SPU__DP_PIN(spu__dget(b,i)))); SPU__DP_END return r; }
+static inline u128 spu_dfs(u128 a, u128 b) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, SPU__DP_PIN(SPU__DP_PIN(spu__dget(a,i))-SPU__DP_PIN(spu__dget(b,i)))); SPU__DP_END return r; }
+static inline u128 spu_dfm(u128 a, u128 b) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, SPU__DP_PIN(SPU__DP_PIN(spu__dget(a,i))*SPU__DP_PIN(spu__dget(b,i)))); SPU__DP_END return r; }
 /* double FMA family: c = rt (accumulator, 3-register). */
-static inline u128 spu_dfma(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(a,i)*spu__dget(b,i)+spu__dget(t,i)); SPU__DP_END return r; }
-static inline u128 spu_dfms(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(a,i)*spu__dget(b,i)-spu__dget(t,i)); SPU__DP_END return r; }
-static inline u128 spu_dfnms(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(t,i)-spu__dget(a,i)*spu__dget(b,i)); SPU__DP_END return r; }
-static inline u128 spu_dfnma(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, -(spu__dget(a,i)*spu__dget(b,i)+spu__dget(t,i))); SPU__DP_END return r; }
+static inline u128 spu_dfma(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, SPU__DP_PIN(SPU__DP_PIN(spu__dget(a,i))*SPU__DP_PIN(spu__dget(b,i))+SPU__DP_PIN(spu__dget(t,i)))); SPU__DP_END return r; }
+static inline u128 spu_dfms(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, SPU__DP_PIN(SPU__DP_PIN(spu__dget(a,i))*SPU__DP_PIN(spu__dget(b,i))-SPU__DP_PIN(spu__dget(t,i)))); SPU__DP_END return r; }
+static inline u128 spu_dfnms(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, SPU__DP_PIN(SPU__DP_PIN(spu__dget(t,i))-SPU__DP_PIN(spu__dget(a,i))*SPU__DP_PIN(spu__dget(b,i)))); SPU__DP_END return r; }
+static inline u128 spu_dfnma(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, SPU__DP_PIN(-(SPU__DP_PIN(spu__dget(a,i))*SPU__DP_PIN(spu__dget(b,i))+SPU__DP_PIN(spu__dget(t,i))))); SPU__DP_END return r; }
 /* double compares -> per-lane 64-bit mask (RPCS3 stubs these; sane impl here). */
 static inline u128 spu_dfceq(u128 a, u128 b)  { u128 r; for(int i=0;i<2;i++){ uint64_t m=(spu__dget(a,i)==spu__dget(b,i))?~0ull:0ull; r._u32[i*2]=(uint32_t)(m>>32); r._u32[i*2+1]=(uint32_t)m; } return r; }
 static inline u128 spu_dfcmeq(u128 a, u128 b) { u128 r; for(int i=0;i<2;i++){ double x=spu__dget(a,i),y=spu__dget(b,i); if(x<0)x=-x; if(y<0)y=-y; uint64_t m=(x==y)?~0ull:0ull; r._u32[i*2]=(uint32_t)(m>>32); r._u32[i*2+1]=(uint32_t)m; } return r; }

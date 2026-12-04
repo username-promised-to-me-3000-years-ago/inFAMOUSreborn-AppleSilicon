@@ -4692,3 +4692,30 @@ void spu_dmastat_flush(void)
             g[1] / s / 1000.0, g[3] / s / 1048576.0, g[1] ? (double)g[3] / g[1] : 0.0,
             (g[0] + g[1]) ? 100.0 * g[4] / (double)(g[0] + g[1]) : 0.0, g[5] / s / 1000.0, g[6] / s / 1000.0);
 }
+
+/* CPU trims of 12-04 (Apple): start switches and their PS3_AB phase hook (ab_thread_apple, ppu_loader.cpp). */
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(SPU_DP_FPCR_OLD)
+/* SPU_DP_FPCR (spu_helpers.h, Apple arm64): the DP ops (dfa/dfs/dfm/dfma/dfms/dfnms/dfnma) set round to
+ * nearest + no FZ with one FPCR read and a write in/out only when the bits differ, not the sse2neon
+ * _mm_getcsr/_mm_setcsr pair (fegetround/fesetround calls). SPU_DP_FPCR=0 = sse2neon path (read at start);
+ * SPU_DP_FPCR_PHASE=0|1 = on only in PS3_AB phases of that parity. */
+static int s_dp_fpcr_on = 1, s_dp_fpcr_phase = -1;
+__attribute__((constructor)) static void spu_dp_fpcr_init(void)
+{
+    const char* e = getenv("SPU_DP_FPCR");
+    const char* p = getenv("SPU_DP_FPCR_PHASE");
+    s_dp_fpcr_on = !(e && *e == '0');
+    s_dp_fpcr_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+    g_spu_dp_fpcr = s_dp_fpcr_on && s_dp_fpcr_phase != 1;   /* PS3_AB starts in phase 0 */
+    fprintf(stderr, "[spu] DP FPCR (one FPCR read per SPU double op, write only on change): %s%s\n",
+            s_dp_fpcr_on ? "on" : "off (SPU_DP_FPCR=0)",
+            s_dp_fpcr_on && s_dp_fpcr_phase >= 0 ? (s_dp_fpcr_phase ? " in odd PS3_AB phases" : " in even PS3_AB phases") : "");
+}
+#endif
+void spu_cpu_trims_ab_phase(int phase)
+{
+    (void)phase;
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(SPU_DP_FPCR_OLD)
+    if (s_dp_fpcr_on && s_dp_fpcr_phase >= 0) g_spu_dp_fpcr = (phase & 1) == s_dp_fpcr_phase;
+#endif
+}

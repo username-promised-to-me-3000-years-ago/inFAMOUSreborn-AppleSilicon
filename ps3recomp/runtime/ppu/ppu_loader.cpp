@@ -4816,6 +4816,7 @@ extern "C" void ps3_ab_start(void)
  * run (cancels heat drift between runs). Phase index, PS3_AB_SEQ masks and PS3_ABX_SEQ bits as on Windows. */
 #include <pthread.h>
 extern "C" void spu_hot_ab_phase(int);   /* spu_drain.c: SPU_FAST_TLS_PHASE */
+extern "C" void spu_cpu_trims_ab_phase(int);   /* spu_channels.c: SPU_DP_FPCR_PHASE, SPU_IBF_MEMO_PHASE */
 static void* ab_thread_apple(void* p)
 {
     unsigned sec = (unsigned)(uintptr_t)p;
@@ -4836,6 +4837,7 @@ static void* ab_thread_apple(void* p)
         g_ab_phase = (int)k;
 #if defined(__APPLE__)
         spu_hot_ab_phase((int)k);   /* SPU_FAST_TLS_PHASE */
+        spu_cpu_trims_ab_phase((int)k);   /* SPU_DP_FPCR_PHASE, SPU_IBF_MEMO_PHASE */
 #endif
 #if defined(PPU_HOT_FAST)
         ppu_hot_ab_phase((int)k);   /* PPU_FAST_TLS_PHASE */
