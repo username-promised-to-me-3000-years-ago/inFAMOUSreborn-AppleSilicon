@@ -681,6 +681,27 @@ static void spu_spawn_host_thread(spu_thread_handle_t* out,
 }
 #endif
 
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+/* SPU_THREAD_QOS=ut|df|in|ui (Apple, test): scheduling class of the SPU thread
+ * group threads (inFAMOUS: the Bink decoder). Unset = inherit it from the PPU
+ * thread that started them (old behaviour). Logs [spu-qos] once per thread. */
+static void spu_host_thread_qos(const spu_thread_t* t)
+{
+    const char* e = getenv("SPU_THREAD_QOS");
+    if (!e || !e[0] || !e[1]) return;
+    qos_class_t q = QOS_CLASS_UNSPECIFIED;
+    if (e[0] == 'u' && e[1] == 't') q = QOS_CLASS_UTILITY;
+    else if (e[0] == 'd' && e[1] == 'f') q = QOS_CLASS_DEFAULT;
+    else if (e[0] == 'i' && e[1] == 'n') q = QOS_CLASS_USER_INITIATED;
+    else if (e[0] == 'u' && e[1] == 'i') q = QOS_CLASS_USER_INTERACTIVE;
+    if (q == QOS_CLASS_UNSPECIFIED) return;
+    const int rc = pthread_set_qos_class_self_np(q, 0);
+    fprintf(stderr, "[spu-qos] spu thread 0x%X group 0x%X: %.2s (%d)\n",
+            (unsigned)t->tid, (unsigned)t->group_id, e, rc);
+}
+#endif
+
 /* Host-thread entry for a thread running its image's own lifted SPU code.
  *
  * Everything SPU here is in runtime/spu/spu_lifted_thread.c; this is the part
@@ -698,6 +719,7 @@ static void* spu_exec_thread_proc(void* arg)
     spu_thread_t* t = (spu_thread_t*)arg;
 #if defined(__APPLE__)
     { char nm[32]; snprintf(nm, sizeof nm, "spu thread %u", (unsigned)t->tid); pthread_setname_np(nm); }   /* Instruments, IOS_CPU_LOG_SECS */
+    spu_host_thread_qos(t);
 #endif
     spu_lifted_thread_result r;
     spu_lifted_thread_run(t->sctx, &r);
@@ -740,6 +762,7 @@ static void* spu_fallback_thread_proc(void* arg)
     spu_thread_t* t = (spu_thread_t*)arg;
 #if defined(__APPLE__)
     { char nm[32]; snprintf(nm, sizeof nm, "spu thread %u", (unsigned)t->tid); pthread_setname_np(nm); }   /* Instruments, IOS_CPU_LOG_SECS */
+    spu_host_thread_qos(t);
 #endif
     int32_t rc = 0;
     if (t->fb_handler) {
