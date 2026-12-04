@@ -65,7 +65,9 @@ extern "C" int  port_game_menu_restarting(void);   /* game_menu.mm */
 extern "C" int  port_game_menu_gamepad_event(const SDL_Event* e);
 
 /* game_menu.mm: apply a Graphics choice made in the in-game menu. */
-extern "C" void port_ios_gfx_apply_live(void) { port_gfx_apply_live(); }
+extern "C" void port_perf_stats_attach(void* uiwindow);   /* perf_stats.mm, main thread */
+extern "C" void port_perf_stats_apply(void);
+extern "C" void port_ios_gfx_apply_live(void) { port_gfx_apply_live(); port_perf_stats_apply(); }
 /* game_menu.mm: the frame cap the game runs with, in fps (0 = unlocked). */
 extern "C" int port_frame_cap_now(void) { return g_ui_fps_cap > 0 ? g_ui_fps_cap : 0; }
 extern "C" void port_ios_import_show(void* uiwindow, const char* dest_root, void (^done)(void));   /* ios_import.mm */
@@ -700,6 +702,7 @@ static bool SDLCALL app_events(void*, SDL_Event* e)
     }
     case SDL_EVENT_DID_ENTER_FOREGROUND:
         port_gfx_apply_live();   /* a Graphics choice made in the Settings app meanwhile */
+        port_perf_stats_apply();
         fprintf(stderr, "[ios-mem] foreground: footprint %zu MB, available %zu MB\n",
                 footprint_mb(), os_proc_available_memory() >> 20);
         /* the in-game menu keeps the game paused until it closes */
@@ -794,6 +797,7 @@ int main(int argc, char* argv[])
         if (uiwin && cpu_ok) {
             port_touch_pad_attach(uiwin);
             update_touch_pad();
+            port_perf_stats_attach(uiwin);   /* over the touch controls, under the menu */
             s_uiwin = (__bridge UIWindow*)uiwin;
             s_layer = layer;
             log_geometry("start");

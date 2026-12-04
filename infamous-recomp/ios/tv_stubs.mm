@@ -9,6 +9,7 @@
 extern "C" void port_touch_pad_attach(void*) {}
 extern "C" void port_touch_pad_gamepads(int) {}
 extern "C" void port_touch_pad_menu(int) {}
+extern "C" double port_touch_pad_clear_y(void) { return 0; }
 
 extern "C" void port_ios_import_show(void* uiwindow, const char* dest_root, void (^done)(void))
 {

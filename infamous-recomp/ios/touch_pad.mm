@@ -40,6 +40,7 @@ enum { NBUTTONS = sizeof kButtons / sizeof kButtons[0] };
 enum { ROLE_NONE = -3, ROLE_LSTICK = -2, ROLE_RSTICK = -1 };   /* >= 0: a button index */
 
 @interface PortTouchPad : UIView
+@property(nonatomic, readonly) CGRect menuRect;
 @end
 
 @implementation PortTouchPad {
@@ -318,6 +319,12 @@ static void touch_pad_apply(void)
     if (!s_pad) return;
     const BOOL hide = s_menu_open || (s_mode != 1 && s_gamepads > 0);
     if (s_pad.hidden != hide) s_pad.hidden = hide;
+}
+
+/* Main thread (perf_stats.mm): the bottom of the MENU button while the controls show, else 0. */
+extern "C" double port_touch_pad_clear_y(void)
+{
+    return (s_pad && !s_pad.hidden) ? (double)CGRectGetMaxY(s_pad.menuRect) : 0.0;
 }
 
 extern "C" void port_touch_pad_attach(void* uiwindow)

@@ -2484,8 +2484,61 @@ static void eng_gpu_error(id<MTLCommandBuffer> c)
             e ? e.domain.UTF8String : "?", e ? (long)e.code : 0L,
             e ? e.localizedDescription.UTF8String : "no error object", ms > 0 ? ms : 0.0);
 }
+/* Performance stats overlay (Apple port, ios/perf_stats.mm): game frames, the longest
+ * frame, and GPU time (overlap counted once) since the last rsx_metal_perf_take. Counted
+ * only while the overlay is on (rsx_metal_perf_enable). */
+static _Atomic int s_perf_on;
+static os_unfair_lock s_perf_lock = OS_UNFAIR_LOCK_INIT;
+static u64    s_perf_last_ns, s_perf_max_ns, s_perf_gpu_ns;   /* under s_perf_lock */
+static u32    s_perf_frames;                                  /* under s_perf_lock */
+static double s_perf_gpu_end;                                 /* under s_perf_lock */
+static void eng_perf_frame(void)
+{
+    if (!atomic_load_explicit(&s_perf_on, memory_order_relaxed)) return;
+    const u64 now = eng_now_ns();
+    os_unfair_lock_lock(&s_perf_lock);
+    if (s_perf_last_ns && now - s_perf_last_ns > s_perf_max_ns) s_perf_max_ns = now - s_perf_last_ns;
+    s_perf_last_ns = now;
+    s_perf_frames++;
+    os_unfair_lock_unlock(&s_perf_lock);
+}
+static void eng_perf_gpu(double s0, double e0)
+{
+    if (!(e0 > s0)) return;
+    os_unfair_lock_lock(&s_perf_lock);
+    const double from = s0 > s_perf_gpu_end ? s0 : s_perf_gpu_end;
+    if (e0 > from) s_perf_gpu_ns += (u64)((e0 - from) * 1e9);
+    if (e0 > s_perf_gpu_end) s_perf_gpu_end = e0;
+    os_unfair_lock_unlock(&s_perf_lock);
+}
+void rsx_metal_perf_enable(int on)
+{
+    os_unfair_lock_lock(&s_perf_lock);
+    s_perf_last_ns = s_perf_max_ns = s_perf_gpu_ns = 0;
+    s_perf_frames = 0;
+    os_unfair_lock_unlock(&s_perf_lock);
+    atomic_store(&s_perf_on, on ? 1 : 0);
+}
+/* Since the last call: game frames presented, the longest gap between two (ms), GPU time (ms).
+ * A gap that spans a whole call with no frame is not counted. */
+void rsx_metal_perf_take(unsigned* frames, double* max_ms, double* gpu_ms)
+{
+    os_unfair_lock_lock(&s_perf_lock);
+    *frames = s_perf_frames;
+    *max_ms = (double)s_perf_max_ns / 1e6;
+    *gpu_ms = (double)s_perf_gpu_ns / 1e6;
+    /* A whole period with no frame (in-game menu, background, a long load): the next
+     * frame starts a new gap instead of reporting the pause as one long frame. */
+    if (!s_perf_frames) s_perf_last_ns = 0;
+    s_perf_frames = 0;
+    s_perf_max_ns = s_perf_gpu_ns = 0;
+    os_unfair_lock_unlock(&s_perf_lock);
+}
+
 static void eng_gpu_commit(id<MTLCommandBuffer> cb)
 {
+    if (atomic_load_explicit(&s_perf_on, memory_order_relaxed))
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { eng_perf_gpu(c.GPUStartTime, c.GPUEndTime); }];
     if (s_gpu_stats < 0) {
         const char* e = getenv("PS3RECOMP_METAL_GPU_STATS");
         s_gpu_stats = (e && *e == '1');
@@ -4645,6 +4698,12 @@ void rsx_metal_set_metalfx(int on)
     fprintf(stderr, "[metalfx] upscaling %s (setting)\n", s_mfx_on ? "MetalFX" : "plain");
 }
 
+/* Upscaling in use for a screen larger than the game image: 1 MetalFX, 0 plain, -1 not known yet. */
+int rsx_metal_metalfx_now(void)
+{
+    return s_dev ? eng_metalfx_on() : -1;
+}
+
 /* METALFX_PHASE=0|1 (A/B test only): MetalFX only in PS3_AB phases of that parity (ppu_loader.cpp
  * phase clock), plain linear scaling in the others. Unset = always as eng_metalfx_on() says. */
 extern volatile int g_ab_phase;
@@ -4707,6 +4766,7 @@ static id<MTLTexture> eng_metalfx_upscale(id<MTLCommandBuffer> cb, id<MTLTexture
 }
 #else
 void rsx_metal_set_metalfx(int on) { (void)on; }
+int rsx_metal_metalfx_now(void) { return s_dev ? 0 : -1; }
 #endif
 
 /* ---- Even frame pacing (NFS port #7) ---------------------------------------
@@ -5318,6 +5378,7 @@ static void eng_present(void* user, u32 surface)
 {
     (void)user;
     eng_rfbound_report();
+    eng_perf_frame();
     id<MTLTexture> src = eng_obj(surface);
     eng_pool_tick();
     if (!src) { eng_encode_and_commit(nil); return; }
