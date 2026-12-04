@@ -564,6 +564,15 @@ if(PORT_ENABLE_SPU)
             if(PORT_SPU_MERGE)
                 find_package(Python3 COMPONENTS Interpreter REQUIRED)
                 separate_arguments(_margs UNIX_COMMAND "${PORT_SPU_MERGE_ARGS}")
+                # test arguments write their own file (spu_recomp_rm_<hash>.c) beside spu_recomp.c, so a build
+                # folder with other arguments does not overwrite the default form the other build folders compile
+                set(_rmname "spu_recomp_rm.c")
+                if(NOT PORT_SPU_MERGE_ARGS STREQUAL "")
+                    string(MD5 _mh "${PORT_SPU_MERGE_ARGS}")
+                    string(SUBSTRING "${_mh}" 0 8 _mh)
+                    set(_rmname "spu_recomp_rm_${_mh}.c")
+                    list(APPEND _margs --out "${_rmname}")
+                endif()
                 set(_mtools "")
                 foreach(_t IN ITEMS spu_merge.py spu_regcache.py spu_ibfast.py spu_v200.py)
                     list(APPEND _mtools "${PS3RECOMP_DIR}/tools/${_t}")
@@ -573,11 +582,11 @@ if(PORT_ENABLE_SPU)
                     if(_f MATCHES "/(jobmod_[^/]+)/spu_recomp\\.c$")
                         set(_jm "${CMAKE_MATCH_1}")
                         get_filename_component(_d "${_f}" DIRECTORY)
-                        add_custom_command(OUTPUT "${_d}/spu_recomp_rm.c"
+                        add_custom_command(OUTPUT "${_d}/${_rmname}"
                             COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/spu_merge.py" "${_d}" ${_margs}
                             DEPENDS "${_f}" ${_mtools}
                             COMMENT "spu_merge.py ${_jm}" VERBATIM)
-                        list(APPEND _spu_rm "${_d}/spu_recomp_rm.c")
+                        list(APPEND _spu_rm "${_d}/${_rmname}")
                     endif()
                 endforeach()
                 list(LENGTH _spu_rm _spu_rm_n)
