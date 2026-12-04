@@ -20,7 +20,10 @@
  *   asked for the first time Restart now is used; without them the menu says
  *   to open the game from the Home Screen. MENU_NOTIFY=0 (tests) skips the
  *   notification.
- * - "Graphics": Shadows and Upscaling, which change at once.
+ * - "Graphics": Shadows, Upscaling and Frame rate, which change at once.
+ *   Frame rate: Unlocked, 40 or 30 fps. A cap paces the game and the
+ *   display evenly (apple/gfx_settings.h, rsx_metal_backend.m); 40 fits a
+ *   120 Hz screen (3 refreshes a frame), 30 any screen.
  * Both use the keys of the Settings app (apple/gfx_settings.h), so they always
  * agree. On a short, wide screen (iPhone in landscape) the groups sit side by
  * side.
@@ -43,6 +46,7 @@ extern "C" void port_app_set_paused(int paused);   /* main.cpp: 0 run, 1 backgro
 extern "C" void port_touch_pad_menu(int open);     /* touch_pad.mm */
 extern "C" void port_ios_gfx_apply_live(void);     /* ios_shell.mm */
 extern "C" int  rsx_engine_shadow_maps(void);
+extern "C" int  port_frame_cap_now(void);         /* ios_shell.mm: frame cap in fps, 0 = unlocked */
 extern "C" void port_game_menu_close(void);
 /* runtime/ppu/ppu_ss_probe.cpp (all Apple builds; 0 / no-ops without save states) */
 extern "C" int  port_ss_available(void);
@@ -55,17 +59,19 @@ static const MenuRow kRows[] = {
     { "Shadows",    @"Shadows",     3, { "On", "Near only", "Off" },                     { 2, 1, 0 } },
     { "Resolution", @"RenderScale", 5, { "720p", "630p", "540p", "450p", "360p" },        { 100, 87.5, 75, 62.5, 50 } },
     { "Upscaling",  @"Upscaling",   2, { "MetalFX", "Simple" },                          { 1, 0 } },
+    { "Frame rate", @"FrameRate",   3, { "Unlocked", "40 fps", "30 fps" },               { 0, 40, 30 } },
 };
-enum { NROWS = sizeof kRows / sizeof kRows[0], ROW_SHADOWS = 0, ROW_RESOLUTION = 1, ROW_UPSCALING = 2 };
+enum { NROWS = sizeof kRows / sizeof kRows[0], ROW_SHADOWS = 0, ROW_RESOLUTION = 1, ROW_UPSCALING = 2, ROW_FRAMERATE = 3 };
 /* What the gamepad can point at, top to bottom. */
-enum { F_RESTART, F_SAVE, F_LOAD, F_RESOLUTION, F_SHADOWS, F_UPSCALING, F_RESUME, NFOCUS };
+enum { F_RESTART, F_SAVE, F_LOAD, F_RESOLUTION, F_SHADOWS, F_UPSCALING, F_FRAMERATE, F_RESUME, NFOCUS };
 static int focus_row(int f)
 {
-    return f == F_RESOLUTION ? ROW_RESOLUTION : f == F_SHADOWS ? ROW_SHADOWS : f == F_UPSCALING ? ROW_UPSCALING : -1;
+    return f == F_RESOLUTION ? ROW_RESOLUTION : f == F_SHADOWS ? ROW_SHADOWS : f == F_UPSCALING ? ROW_UPSCALING
+         : f == F_FRAMERATE ? ROW_FRAMERATE : -1;
 }
 static int row_focus(int row)
 {
-    return row == ROW_RESOLUTION ? F_RESOLUTION : row == ROW_SHADOWS ? F_SHADOWS : F_UPSCALING;
+    return row == ROW_RESOLUTION ? F_RESOLUTION : row == ROW_SHADOWS ? F_SHADOWS : row == ROW_UPSCALING ? F_UPSCALING : F_FRAMERATE;
 }
 
 /* Save slots in Documents: 0 the menu save, 1 the background save (ios_shell.mm). */
@@ -104,6 +110,7 @@ static double running_value(int row)
     switch (row) {
     case ROW_SHADOWS: { const int n = rsx_engine_shadow_maps(); return n < 0 ? 2 : n == 0 ? 0 : 1; }
     case ROW_RESOLUTION: return (e = getenv("RENDER_SCALE")) && *e ? atof(e) : 100;
+    case ROW_FRAMERATE: return port_frame_cap_now();
     default: return (e = getenv("METALFX")) && *e == '0' ? 0 : 1;
     }
 }
@@ -339,7 +346,7 @@ static UILabel* menu_label(const char* text)
 {
     [super layoutSubviews];
     const CGRect b = self.bounds;
-    const int n0 = _ss ? 3 : 1, n1 = 2;
+    const int n0 = _ss ? 3 : 1, n1 = 3;
     const CGFloat pad = 14, titleH = 30, headH = 36, inset = 12, gap = 12, resumeH = 46, lw = 110;
     const CGFloat boxFixed = headH + 8;   /* header + top / bottom margins */
     /* short, wide screen (iPhone in landscape): the groups side by side */
@@ -384,12 +391,13 @@ static UILabel* menu_label(const char* text)
     }
     [self placeRow:ROW_RESOLUTION x:x0 y:y w:w0 h:rowH lw:lw];
 
-    /* group 1: Shadows, Upscaling */
+    /* group 1: Shadows, Upscaling, Frame rate */
     const CGFloat x1 = r1.origin.x + inset, w1 = r1.size.width - 2 * inset;
     _head[1].frame = CGRectMake(x1, r1.origin.y + 2, w1, headH);
     y = r1.origin.y + headH + 2;
     [self placeRow:ROW_SHADOWS x:x1 y:y w:w1 h:rowH lw:lw];
     [self placeRow:ROW_UPSCALING x:x1 y:y + rowH w:w1 h:rowH lw:lw];
+    [self placeRow:ROW_FRAMERATE x:x1 y:y + 2 * rowH w:w1 h:rowH lw:lw];
 
     _resume.frame = CGRectMake(pad, H - pad - resumeH, W - 2 * pad, resumeH);
 }

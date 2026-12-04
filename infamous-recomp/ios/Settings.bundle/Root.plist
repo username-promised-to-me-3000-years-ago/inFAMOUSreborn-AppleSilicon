@@ -11,7 +11,7 @@
 			<key>Title</key>
 			<string>Graphics</string>
 			<key>FooterText</key>
-			<string>Shadows take a lot of work every frame. Near only or Off gives a higher frame rate. Upscaling and Shadows change when you go back to the game. Resolution changes the next time the game starts.</string>
+			<string>Shadows take a lot of work every frame. Near only or Off gives a higher frame rate. A frame rate cap gives even frames and less heat: 40 fps suits 120 Hz screens, 30 fps any screen. Upscaling, Shadows and Frame rate change when you go back to the game. Resolution changes the next time the game starts.</string>
 		</dict>
 		<dict>
 			<key>Type</key>
@@ -79,6 +79,28 @@
 			<array>
 				<integer>1</integer>
 				<integer>0</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Title</key>
+			<string>Frame rate</string>
+			<key>Key</key>
+			<string>FrameRate</string>
+			<key>DefaultValue</key>
+			<integer>0</integer>
+			<key>Titles</key>
+			<array>
+				<string>Unlocked</string>
+				<string>40 fps</string>
+				<string>30 fps</string>
+			</array>
+			<key>Values</key>
+			<array>
+				<integer>0</integer>
+				<integer>40</integer>
+				<integer>30</integer>
 			</array>
 		</dict>
 	</array>

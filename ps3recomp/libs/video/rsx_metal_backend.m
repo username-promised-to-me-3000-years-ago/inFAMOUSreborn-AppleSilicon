@@ -80,6 +80,7 @@
 static id<MTLDevice>       s_dev;
 static id<MTLCommandQueue> s_queue;
 static CAMetalLayer*       s_layer;      /* windowed only   */
+void rsx_metal_set_display_hz(int hz);   /* even frame pacing (eng_present_drawable) */
 static id<MTLTexture>      s_offscreen;  /* headless only   */
 static id<MTLTexture>      s_depth;      /* depth + stencil, both surfaces  */
 #if !TARGET_OS_IPHONE
@@ -518,6 +519,10 @@ static int create_window_impl(const char* title)
     NSView* view = [s_window contentView];
     [view setWantsLayer:YES];
     [view setLayer:s_layer];
+    if (@available(macOS 12.0, *)) {   /* even frame pacing: the refresh grid (eng_present_drawable) */
+        NSScreen* scr = [s_window screen] ? [s_window screen] : [NSScreen mainScreen];
+        if (scr) rsx_metal_set_display_hz((int)scr.maximumFramesPerSecond);
+    }
 
     [s_window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -4484,6 +4489,100 @@ static id<MTLTexture> eng_metalfx_upscale(id<MTLCommandBuffer> cb, id<MTLTexture
 void rsx_metal_set_metalfx(int on) { (void)on; }
 #endif
 
+/* ---- Even frame pacing (NFS port #7) ---------------------------------------
+ * With a frame cap on (g_ui_fps_cap > 0: the Frame rate setting, UI_FPS_CAP),
+ * the game already starts each frame one period after the last
+ * (infamous_clock_probe.h cap_pace). Here each present asks for the same
+ * spacing (presentDrawable:atTime:), half a refresh before a refresh, so
+ * timing noise cannot move a frame onto the next refresh: at 30 fps on a
+ * 60 Hz screen every frame stays up for exactly 2 refreshes. A frame that
+ * misses its time restarts the spacing from now (no burst to catch up).
+ * Unlocked: plain present, as before. PRESENT_PACE=0 turns the display side
+ * off; PRESENT_LEAD_MS (default 20) is the GPU's head start;
+ * PRESENT_PACE_LOG=1 logs every 5 s. */
+extern volatile int g_ui_fps_cap;   /* rsx_ui_overlay.c */
+static _Atomic double s_pace_vsync_ref;      /* a past refresh (presentedTime), media clock */
+static _Atomic int    s_pace_display_hz = 60;
+static _Atomic unsigned s_pace_hold[5];        /* PRESENT_PACE_LOG: frames held 1, 2, 3, 4, 5+ refreshes */
+void rsx_metal_set_display_hz(int hz)
+{
+    if (hz < 24 || hz > 480 || hz == atomic_load(&s_pace_display_hz)) return;
+    atomic_store(&s_pace_display_hz, hz);
+    fprintf(stderr, "[rsx metal] display %d Hz\n", hz);
+}
+static void eng_present_drawable(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable)
+{
+    static int s_on = -1, s_log = 0, s_rate = 0;
+    static double s_lead = 0.020, s_last_due = 0, s_win = 0;
+    static unsigned s_shown = 0, s_late = 0;
+    if (__builtin_expect(s_on < 0, 0)) {
+        const char* e = getenv("PRESENT_PACE");
+        const char* l = getenv("PRESENT_LEAD_MS");
+        s_on = !(e && *e == '0');
+        if (l && *l && atof(l) >= 0) s_lead = atof(l) / 1000.0;
+        s_log = getenv("PRESENT_PACE_LOG") != NULL;
+        if (!s_on) fprintf(stderr, "[rsx metal] even present off (PRESENT_PACE=0)\n");
+    }
+    const int r = g_ui_fps_cap;
+    if (!s_on || r <= 0) {
+        if (s_rate) { s_rate = 0; fprintf(stderr, "[rsx metal] even present off (unlocked)\n"); }
+        [cb presentDrawable:drawable];
+        return;
+    }
+    if (r != s_rate) {
+        s_rate = r; s_last_due = 0;
+        fprintf(stderr, "[rsx metal] even present at %d fps on a %d Hz display (lead %.0f ms)\n",
+                r, atomic_load(&s_pace_display_hz), s_lead * 1000.0);
+    }
+    const double period = 1.0 / r, now = CACurrentMediaTime();
+    const double tick = 1.0 / atomic_load(&s_pace_display_hz), ref = atomic_load(&s_pace_vsync_ref);
+    double due = s_last_due > 0 ? s_last_due + period : 0;   /* s_last_due: the ideal time, unsnapped */
+    if (due < now + s_lead || due > now + s_lead + 3 * period) {   /* late, or queued too far ahead */
+        if (s_last_due > 0) s_late++;
+        due = now + s_lead;
+    }
+    s_last_due = due;
+    /* Show it at the middle of the refresh interval it falls in, measured from
+     * the latest presented frame. When the rate divides the refresh rate (30
+     * or 60 on 60 Hz, 40 on 120 Hz) every frame stays up equally long, and the
+     * chain follows the real refreshes (they drift from the nominal rate;
+     * without this the chain would walk onto a refresh within seconds). Other
+     * rates (30 on 50 Hz) keep the ideal chain and so the average rate. */
+    if (ref > 0) {
+        due = ref + (floor((due - ref) / tick) + 0.5) * tick;
+        if (due < now + s_lead * 0.5) due += tick;
+        const double k = period / tick;
+        if (fabs(k - round(k)) < 0.02) s_last_due = due;
+    }
+#if !TARGET_OS_SIMULATOR   /* the simulator has no presented time */
+    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+        const CFTimeInterval t = d.presentedTime;
+        if (t <= 0) return;
+        if (s_log) {   /* how many refreshes each frame stayed up */
+            const double prev = atomic_exchange(&s_pace_vsync_ref, t);
+            if (prev > 0) {
+                const int k = (int)lround((t - prev) * atomic_load(&s_pace_display_hz));
+                atomic_fetch_add(&s_pace_hold[k < 1 ? 0 : k > 4 ? 4 : k - 1], 1);
+            }
+        } else
+            atomic_store(&s_pace_vsync_ref, t);
+    }];
+#endif
+    [cb presentDrawable:drawable atTime:due];
+    s_shown++;
+    if (s_log) {
+        if (!s_win) s_win = now;
+        if (now - s_win >= 5.0) {
+            unsigned h[5];
+            for (int i = 0; i < 5; i++) h[i] = atomic_exchange(&s_pace_hold[i], 0);
+            fprintf(stderr, "[pace] %u frames shown, %u restarted (late), %d fps, lead %.0f ms;"
+                    " held 1/2/3/4/5+ refreshes: %u %u %u %u %u\n",
+                    s_shown, s_late, r, s_lead * 1000.0, h[0], h[1], h[2], h[3], h[4]);
+            s_win = now; s_shown = s_late = 0;
+        }
+    }
+}
+
 static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
                                 id<MTLTexture> dst)
 {
@@ -4703,7 +4802,7 @@ static void eng_enc_run(const EngBatch* b)
         s_eng_enc_serial = 0;
         if (b->present && dst) eng_blit_to_display(cb, b->present, dst);
         if (b->present) eng_present_shot(cb, b->present, dst);
-        if (drawable) [cb presentDrawable:drawable];
+        if (drawable) eng_present_drawable(cb, drawable);
         const u32 serial = b->serial;
         const int pipelined = b->pipelined;
         dispatch_semaphore_t sem = s_inflight;
@@ -4881,7 +4980,7 @@ static void eng_encode_and_commit_ex(id<MTLTexture> present_dst, int nowait)
         const u32 serial = s_eng_serial++;
         if (present_dst && dst) eng_blit_to_display(cb, present_dst, dst);
         if (present_dst) eng_present_shot(cb, present_dst, dst);
-        if (drawable) [cb presentDrawable:drawable];
+        if (drawable) eng_present_drawable(cb, drawable);
         if (pipelined) {
             dispatch_semaphore_t sem = s_inflight;
             [cb addCompletedHandler:^(id<MTLCommandBuffer> _unused) {
@@ -5415,7 +5514,7 @@ void rsx_metal_backend_present(void)
         }
         if (enc) [enc endEncoding];
 
-        if (drawable) [cb presentDrawable:drawable];
+        if (drawable) eng_present_drawable(cb, drawable);
 
         if (s_headless) {
             /* The readback below must see a completed frame. */

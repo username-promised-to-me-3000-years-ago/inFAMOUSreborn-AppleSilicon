@@ -54,6 +54,7 @@ extern "C" int  port_game_main(int argc, char** argv);   /* main.cpp */
 extern "C" void port_app_set_paused(int paused);         /* main.cpp */
 extern "C" int  port_app_rsx_parked(void);               /* main.cpp */
 extern "C" void rsx_metal_backend_set_layer(void* ca_metal_layer);
+extern "C" void rsx_metal_set_display_hz(int hz);      /* even frame pacing (rsx_metal_backend.m) */
 extern "C" void rsx_metal_backend_wait_idle(void);
 extern "C" void port_touch_pad_attach(void* uiwindow);   /* touch_pad.mm */
 extern "C" void port_touch_pad_gamepads(int count);     /* touch_pad.mm, main thread */
@@ -65,6 +66,8 @@ extern "C" int  port_game_menu_gamepad_event(const SDL_Event* e);
 
 /* game_menu.mm: apply a Graphics choice made in the in-game menu. */
 extern "C" void port_ios_gfx_apply_live(void) { port_gfx_apply_live(); }
+/* game_menu.mm: the frame cap the game runs with, in fps (0 = unlocked). */
+extern "C" int port_frame_cap_now(void) { return g_ui_fps_cap > 0 ? g_ui_fps_cap : 0; }
 extern "C" void port_ios_import_show(void* uiwindow, const char* dest_root, void (^done)(void));   /* ios_import.mm */
 extern "C" int  di_installed(const char* dest_root, char* elf_out, size_t elf_out_len);              /* import/disc_import.c */
 extern "C" volatile int g_ab_phase;                     /* ppu_loader.cpp (PS3_AB in-run A/B) */
@@ -774,6 +777,7 @@ int main(int argc, char* argv[])
             layer.framebufferOnly = YES;
             layer.opaque          = YES;
             rsx_metal_backend_set_layer((__bridge void*)layer);
+            rsx_metal_set_display_hz((int)UIScreen.mainScreen.maximumFramesPerSecond);
             int pw = 0, ph = 0;
             SDL_GetWindowSizeInPixels(win, &pw, &ph);
             fprintf(stderr, "[ios] Metal view %dx%d px\n", pw, ph);

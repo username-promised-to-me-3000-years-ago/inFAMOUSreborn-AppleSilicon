@@ -14,7 +14,12 @@
  * 87.5, 75, 62.5, 50 = 630p, 540p, 450p, 360p), upscaled to the screen
  * (rsx_draw_engine.c RENDER_SCALE). Read at start: a change needs a restart.
  *
- * "Upscaling": 1 MetalFX (default on iOS), 0 plain linear (METALFX). */
+ * "Upscaling": 1 MetalFX (default on iOS), 0 plain linear (METALFX).
+ *
+ * "FrameRate": frame cap in fps, 0 unlocked (default), 40 or 30. The game's
+ * own frame cap (infamous_clock_probe.h, g_ui_fps_cap, UI_FPS_CAP; the same
+ * value the Windows settings menu sets) plus even presents
+ * (rsx_metal_backend.m eng_present_drawable). Changes at once. */
 #pragma once
 #import <Foundation/Foundation.h>
 #include <stdio.h>
@@ -23,6 +28,7 @@
 extern "C" void rsx_engine_set_shadow_maps(int n);
 extern "C" int  rsx_engine_shadow_maps(void);
 extern "C" void rsx_metal_set_metalfx(int on);
+extern "C" volatile int g_ui_fps_cap;   /* rsx_ui_overlay.c: -2 unset, 0 off, else fps */
 
 enum { PORT_GFX_SHADOWS_OFF = 0, PORT_GFX_SHADOWS_NEAR = 1, PORT_GFX_SHADOWS_ON = 2 };
 #define PORT_GFX_NEAR_MAPS 1
@@ -71,6 +77,16 @@ static inline long port_gfx_saved_upscaling(void)
     return [v integerValue] ? 1 : 0;
 }
 
+/* The saved frame cap in fps (0 unlocked), or -1 when never changed. */
+static inline long port_gfx_saved_frame_rate(void)
+{
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"FrameRate"];
+    if (![v respondsToSelector:@selector(integerValue)]) return -1;
+    const long r = (long)[v integerValue];
+    return r <= 0 ? 0 : r < 20 ? 20 : r > 120 ? 120 : r;
+}
+
+static long s_port_gfx_fr_applied = -1;
 static long s_port_gfx_applied = -1;
 static long s_port_gfx_up_applied = -1;
 static double s_port_gfx_rs_applied = -1;
@@ -91,6 +107,14 @@ static inline void port_gfx_apply_env(void)
     if (up >= 0 && !getenv("METALFX") && !getenv("METALFX_PHASE") && !getenv("UPSCALER")) {
         setenv("METALFX", up ? "1" : "0", 0);
         fprintf(stderr, "[gfx] Upscaling: %s (saved setting)\n", up ? "MetalFX" : "plain");
+    }
+    const long fr = port_gfx_saved_frame_rate();
+    s_port_gfx_fr_applied = fr;
+    if (fr > 0 && !getenv("UI_FPS_CAP")) {   /* before launch.env, so its UI_FPS_CAP=0 does not win */
+        char b[16];
+        snprintf(b, sizeof b, "%ld", fr);
+        setenv("UI_FPS_CAP", b, 0);
+        fprintf(stderr, "[gfx] Frame rate: %ld fps (saved setting)\n", fr);
     }
     const long sh = port_gfx_saved_shadows();
     s_port_gfx_applied = sh;
@@ -114,6 +138,13 @@ static inline void port_gfx_apply_live(void)
         s_port_gfx_up_applied = up;
         rsx_metal_set_metalfx((int)up);
     }
+    const long fr = port_gfx_saved_frame_rate();
+    if (fr >= 0 && fr != s_port_gfx_fr_applied) {
+        s_port_gfx_fr_applied = fr;
+        g_ui_fps_cap = (int)fr;
+        if (fr) fprintf(stderr, "[gfx] Frame rate: %ld fps (changed)\n", fr);
+        else fprintf(stderr, "[gfx] Frame rate: unlocked (changed)\n");
+    }
     const double rs = port_gfx_saved_render_scale();
     if (rs != s_port_gfx_rs_applied) {
         s_port_gfx_rs_applied = rs;
@@ -134,3 +165,16 @@ static inline void port_gfx_set_shadows(long sh, bool save)
     rsx_engine_set_shadow_maps(port_gfx_shadow_maps(sh));
     fprintf(stderr, "[gfx] Shadows: %s (menu)\n", port_gfx_shadows_name(sh));
 }
+
+/* macOS menu: frame cap now and save (0 = unlocked). */
+static inline void port_gfx_set_frame_rate(long fr, bool save)
+{
+    if (save) [NSUserDefaults.standardUserDefaults setInteger:fr forKey:@"FrameRate"];
+    s_port_gfx_fr_applied = fr;
+    g_ui_fps_cap = (int)fr;
+    if (fr) fprintf(stderr, "[gfx] Frame rate: %ld fps (menu)\n", fr);
+    else fprintf(stderr, "[gfx] Frame rate: unlocked (menu)\n");
+}
+
+/* The frame cap the game runs with, in fps (0 = unlocked). */
+static inline long port_gfx_frame_rate_now(void) { return g_ui_fps_cap > 0 ? g_ui_fps_cap : 0; }

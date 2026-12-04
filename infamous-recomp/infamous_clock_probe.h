@@ -226,6 +226,14 @@ static void init()
     { const char* k = std::getenv("INFAMOUS_FPS_CAP_KEY");
       if (k && *k == '1') { cap_key = true; cap_active = false; if (!(cap_fps >= 5.0 && cap_fps <= 240.0)) cap_fps = 30.0;
                             std::fprintf(stderr, "[FPSCAP] v150 F7 toggles a %.0f fps cap (starts OFF)\n", cap_fps); } }
+#if defined(__APPLE__)
+    // Apple port: no settings overlay. The Frame rate setting arrives as UI_FPS_CAP (apple/gfx_settings.h) and can
+    // change while the game runs (g_ui_fps_cap), so arm the hook whenever UI_FPS_CAP is set; g_ui_fps_cap decides.
+    if (const char* u = std::getenv("UI_FPS_CAP"); u && *u) {
+        if (g_ui_fps_cap == -2) g_ui_fps_cap = std::atoi(u);
+        if (!(cap_fps >= 5.0 && cap_fps <= 240.0)) cap_fps = 30.0;
+    }
+#endif
     sim_on = e && !std::strcmp(e, "1");
     if (!sim_on && !(cap_fps >= 5.0 && cap_fps <= 240.0)) return;
     if (word(0x7840B8) != 0x76959C || word(0x7615A4) != base) {

@@ -326,7 +326,8 @@ static NSTextField* label(NSString* s, CGFloat size, NSFontWeight w, NSColor* c)
 
 @end
 
-/* Graphics menu: Shadows On / Near Only / Off, applied at once. Saved for
+/* Graphics menu: Shadows On / Near Only / Off and Frame rate Unlocked /
+ * 40 / 30 fps, applied at once. Saved for
  * the next start only in the app bundle (a terminal run keeps its own env). */
 @interface PortGfxMenu : NSObject <NSMenuItemValidation>
 @end
@@ -335,10 +336,16 @@ static NSTextField* label(NSString* s, CGFloat size, NSFontWeight w, NSColor* c)
 {
     port_gfx_set_shadows((long)item.tag, in_app_bundle());
 }
+- (void)setFrameRate:(NSMenuItem*)item
+{
+    port_gfx_set_frame_rate((long)item.tag, in_app_bundle());
+}
 - (BOOL)validateMenuItem:(NSMenuItem*)item
 {
     if (item.action == @selector(setShadows:))
         item.state = item.tag == port_gfx_shadows_now() ? NSControlStateValueOn : NSControlStateValueOff;
+    else if (item.action == @selector(setFrameRate:))
+        item.state = item.tag == port_gfx_frame_rate_now() ? NSControlStateValueOn : NSControlStateValueOff;
     return YES;
 }
 @end
@@ -376,6 +383,16 @@ static void build_menu(void)
         { @"On", PORT_GFX_SHADOWS_ON }, { @"Near Only", PORT_GFX_SHADOWS_NEAR }, { @"Off", PORT_GFX_SHADOWS_OFF } };
     for (const auto& o : shadows) {
         NSMenuItem* it = [gm addItemWithTitle:o.title action:@selector(setShadows:) keyEquivalent:@""];
+        it.target = gfx;
+        it.tag = o.value;
+        it.indentationLevel = 1;
+    }
+    [gm addItem:NSMenuItem.separatorItem];
+    [gm addItemWithTitle:@"Frame rate" action:nil keyEquivalent:@""].enabled = NO;
+    const struct { NSString* title; long value; } rates[] = {
+        { @"Unlocked", 0 }, { @"40 fps", 40 }, { @"30 fps", 30 } };
+    for (const auto& o : rates) {
+        NSMenuItem* it = [gm addItemWithTitle:o.title action:@selector(setFrameRate:) keyEquivalent:@""];
         it.target = gfx;
         it.tag = o.value;
         it.indentationLevel = 1;
