@@ -167,6 +167,38 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-04 (late) — iPhone test of the latest build; saved shaders kept across builds
+
+- **iPhone 16 Pro (user played it, two plays, 450p + MetalFX, shadows near):**
+  gameplay 46.2 / 45.1 flips/s, phone hot (thermal 2).
+  Play 1: one 9.6 s freeze. Cause: a new build = a new shader folder, so
+  every guest program was translated and compiled again on the frame clock
+  (translate 2.1 s, MSL compile 10.8 s, PSO 1.9 s for ~180 programs).
+  Play 2: 184 saved shaders loaded at start in 71 ms, no freezes.
+- **Windows does it this way:** D3D12 keys its shader cache on a hash of
+  (HLSL text, target): `shadercache\<hash>_<target>.cso`. Not per build.
+- **Fix (5615d58):** the MSL folder is keyed on the translator, not the build:
+  CMake hashes `rsx_shader_msl.cpp/.h` and the static glslang / SPIRV-Tools /
+  spirv-cross libs (`PS3RECOMP_MSL_XLAT_KEY`; those files re-run CMake when
+  they change). At run time the LC_UUIDs of translator dylibs are folded in
+  (Mac: Homebrew glslang/SPIRV, 5 dylibs; iOS: static, 0). Folder `x<16 hex>`.
+  `MSL_CACHE_XKEY=0` = old per-build folder. Prewarm still compiles the newest
+  other folder too, so the first run after this change is warm in Metal.
+- **Checks:** Mac `runs/20261204-192311-xk1` filled a new folder (139);
+  `runs/20261204-192649-xk2` (build-mac-ss, other binary, same folder):
+  139 hits, `MSL_CACHE_VERIFY=1` 0 differ. iPad `runs/20261204-194059-ipad-xk1`:
+  new folder `x77349fd1ee47188c` filled (200), prewarm from the old folder
+  (MSL compile 5 ms, PSO 23 ms in total; translate 1.7 s spread over the run),
+  no `[stallbt]`, 59.8 flips/s.
+- **spu_merge.py (1e91cd3):** a build folder with `PORT_SPU_MERGE_ARGS` set
+  writes `spu_recomp_rm_<md5 of args>.c`, so it no longer overwrites the default
+  `spu_recomp_rm.c` the other build folders compile. Output written only when
+  it changes. `--chains` hit a merged function with no cached registers (data
+  lifted as code): its bare `SPU_RC_FLUSH` failed to compile; now dropped.
+  Default output byte-identical (2 jobmods compared).
+- **Build slots:** `$WORK_DIR/tools/buildslot.sh <cmd...>` = at most 2 of our
+  builds at once, 2 jobs each (4 in total). Lock dirs in `$WORK_DIR/locks`.
+
 ## 2026-12-04 (night) — SPU region merge (spu_merge.py, PORT_SPU_MERGE): small iPad gain, kept
 
 - **Idea:** the lifted SPU job code is one C function per piece; pieces hand off
