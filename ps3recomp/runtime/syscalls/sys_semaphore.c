@@ -8,6 +8,11 @@
 #include "../memory/vm.h"
 #include <string.h>
 #include <stdlib.h>      /* getenv (else the pointer return is truncated to int) */
+#if defined(__APPLE__)
+/* sys_event.c: LV2_WAKE_FIX / LV2_WAKE_STRESS (missed wake-up at a timed wait's deadline) */
+extern int lv2_wake_fix_timedout(const char* what, unsigned id, int others);
+extern uint64_t lv2_wake_stress_us(int others);
+#endif
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -417,6 +422,9 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
             s->waiters--;
         }
     } else {
+#if defined(__APPLE__)
+        { const uint64_t st = lv2_wake_stress_us(s->waiters); if (st && st < timeout_us) timeout_us = st; }
+#endif
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec  += (time_t)(timeout_us / 1000000);
@@ -429,6 +437,11 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
             s->waiters++;
             int rc = pthread_cond_timedwait(&s->cv, &s->mtx, &ts);
             s->waiters--;
+#if defined(__APPLE__)
+            /* LV2_WAKE_FIX (sys_event.c): a post that came in at the deadline is ours */
+            if (rc == ETIMEDOUT && s->value > 0 && lv2_wake_fix_timedout("semaphore", sem_id, s->waiters))
+                break;
+#endif
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&s->mtx);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;

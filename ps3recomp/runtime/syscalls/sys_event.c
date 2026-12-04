@@ -283,6 +283,65 @@ void sys_event_queue_cancel_by_id(uint32_t queue_id)
             queue_id);
 }
 
+#if defined(__APPLE__)
+/* LV2_WAKE_FIX (Apple; missed wake-up hunt, iPhone freezes 11-12). A timed lv2 wait
+ * (event queue receive, semaphore wait) that came back with ETIMEDOUT returned the
+ * timeout without looking at its predicate again. The posters wake ONE waiter
+ * (pthread_cond_signal); POSIX lets a timed wait that times out at the same moment
+ * absorb that signal, so an event pushed right at the deadline could sit in the
+ * queue while another (infinite) waiter slept on. LV2_WAKE_FIX (on): on ETIMEDOUT
+ * look again under the lock and take what is there (= what the Windows path does:
+ * its loop re-checks before the deadline test). Default on (Apple), as Windows;
+ * LV2_WAKE_FIX=0 = old behaviour. Either way the
+ * case is counted and logged as "[wakefix]" (first 32, then every 100th), with the
+ * number of other threads asleep on the same object (> 0 = a wake could be lost).
+ * LV2_WAKE_STRESS=<us> (test): every timed receive/wait on a queue or semaphore
+ * that already has a sleeper uses a random timeout of 1..us, so deadlines land
+ * on top of posts far more often. */
+static int s_wake_fix = -1;
+static int s_wake_stress_us = -1;
+static long s_wake_seen, s_wake_risky;
+int lv2_wake_fix_on(void)
+{
+    int v = __atomic_load_n(&s_wake_fix, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char* e = getenv("LV2_WAKE_FIX");
+        v = (e && *e == '0') ? 0 : 1;
+        const char* st = getenv("LV2_WAKE_STRESS");
+        __atomic_store_n(&s_wake_stress_us, (st && atoi(st) > 0) ? atoi(st) : 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_wake_fix, v, __ATOMIC_RELAXED);
+        fprintf(stderr, "[wakefix] LV2_WAKE_FIX=%d (timed lv2 waits %s on ETIMEDOUT), stress %d us\n", v,
+                v ? "re-check the queue/count" : "give up", __atomic_load_n(&s_wake_stress_us, __ATOMIC_RELAXED));
+    }
+    return v;
+}
+/* Test only: a random timeout in 1..LV2_WAKE_STRESS us for a timed wait that
+ * has company (0 = leave the caller's timeout). */
+uint64_t lv2_wake_stress_us(int others)
+{
+    (void)lv2_wake_fix_on();
+    const int s = __atomic_load_n(&s_wake_stress_us, __ATOMIC_RELAXED);
+    if (s <= 0 || others <= 0) return 0;
+    return 1 + (uint64_t)arc4random_uniform((uint32_t)s);
+}
+/* A timed wait timed out but its predicate holds. Returns 1 = take it (fix on). */
+int lv2_wake_fix_timedout(const char* what, unsigned id, int others)
+{
+    const int fix = lv2_wake_fix_on();
+    const long n = __atomic_add_fetch(&s_wake_seen, 1, __ATOMIC_RELAXED);
+    const long r = others > 0 ? __atomic_add_fetch(&s_wake_risky, 1, __ATOMIC_RELAXED)
+                              : __atomic_load_n(&s_wake_risky, __ATOMIC_RELAXED);
+    if (n <= 32 || (n % 100) == 0 || (others > 0 && r <= 64))
+        fprintf(stderr, "[wakefix] %s %u: timed wait timed out with work ready, %d other sleeper(s) -> %s "
+                "(#%ld, %ld with sleepers)\n", what, id, others, fix ? "taken" : "dropped (old)", n, r);
+    return fix;
+}
+static int s_evq_sleepers[SYS_EVENT_QUEUE_MAX];   /* under q->lock */
+#define EVQ_SLEEP_IN(q)  (s_evq_sleepers[(q) - g_sys_event_queues]++)
+#define EVQ_SLEEP_OUT(q) (s_evq_sleepers[(q) - g_sys_event_queues]--)
+#define EVQ_SLEEPERS(q)  (s_evq_sleepers[(q) - g_sys_event_queues])
+#endif
+
 /* Diagnostic gates polled on every receive (~140k/s in GH3): read once. */
 static int s_ps3_waitbt = -1, s_ydkj_sputask = -1, s_ydkj_spurs_ready = -1, s_ydkj_fakecomplete = -1, s_ydkj_hle_draw = -1;
 
@@ -538,9 +597,18 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
 
     if (timeout_us == 0) {
         while (q->count == 0 && q->active && !q->cancelled) {
+#if defined(__APPLE__)
+            EVQ_SLEEP_IN(q);
             pthread_cond_wait(&q->not_empty, &q->lock);
+            EVQ_SLEEP_OUT(q);
+#else
+            pthread_cond_wait(&q->not_empty, &q->lock);
+#endif
         }
     } else {
+#if defined(__APPLE__)
+        { const uint64_t st = lv2_wake_stress_us(EVQ_SLEEPERS(q)); if (st && st < timeout_us) timeout_us = st; }
+#endif
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec  += (time_t)(timeout_us / 1000000);
@@ -550,7 +618,16 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
             ts.tv_nsec -= 1000000000L;
         }
         while (q->count == 0 && q->active && !q->cancelled) {
+#if defined(__APPLE__)
+            EVQ_SLEEP_IN(q);
             int rc = pthread_cond_timedwait(&q->not_empty, &q->lock, &ts);
+            EVQ_SLEEP_OUT(q);
+            if (rc == ETIMEDOUT && q->count > 0 && q->active &&
+                lv2_wake_fix_timedout("event queue", queue_id, EVQ_SLEEPERS(q)))
+                break;   /* LV2_WAKE_FIX: an event came in at the deadline: take it */
+#else
+            int rc = pthread_cond_timedwait(&q->not_empty, &q->lock, &ts);
+#endif
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&q->lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
@@ -798,12 +875,25 @@ int sys_event_queue_receive_host(uint32_t queue_id, sys_event_t* out, uint32_t t
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
     }
     while (q->count == 0 && q->active && !q->cancelled) {
+#if defined(__APPLE__)
+        EVQ_SLEEP_IN(q);
+        const int rc = timeout_ms ? pthread_cond_timedwait(&q->not_empty, &q->lock, &ts)
+                                  : pthread_cond_wait(&q->not_empty, &q->lock);
+        EVQ_SLEEP_OUT(q);
+        if (rc == ETIMEDOUT) {
+            if (q->count > 0 && q->active &&
+                lv2_wake_fix_timedout("event queue (host)", queue_id, EVQ_SLEEPERS(q)))
+                break;   /* LV2_WAKE_FIX */
+            pthread_mutex_unlock(&q->lock); return 1;
+        }
+#else
         if (timeout_ms) {
             if (pthread_cond_timedwait(&q->not_empty, &q->lock, &ts) == ETIMEDOUT) {
                 pthread_mutex_unlock(&q->lock); return 1; }
         } else {
             pthread_cond_wait(&q->not_empty, &q->lock);
         }
+#endif
     }
     if (q->count == 0 || !q->active) { pthread_mutex_unlock(&q->lock); return -1; }
     *out = q->buffer[q->head];
