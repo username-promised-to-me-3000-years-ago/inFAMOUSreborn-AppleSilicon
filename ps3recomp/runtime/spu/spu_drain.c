@@ -53,10 +53,64 @@ typedef struct spu_irq_frame {
  * registered here; longjmp landing sites truncate the registry; an iret only
  * unwinds to a frame that is still registered. */
 enum { SPU_IRQ_LIVE_MAX = 64 };
-static SPU_THREAD_LOCAL spu_irq_frame* g_irq_live[SPU_IRQ_LIVE_MAX];
 #if defined(SPU_HOT_TLS)
 SPU_HOT_TLS_DEFINE;                  /* Apple: g_irq_live_n + g_spu_trampoline_fn in one block (spu_context.h) */
+#  define g_irq_live ((spu_irq_frame**)SPU_HOT.irq_live)   /* Apple: in the hot block too */
+_Static_assert(sizeof(((spu_hot_tls*)0)->irq_live) / sizeof(void*) == SPU_IRQ_LIVE_MAX, "hot irq_live size");
+#if defined(SPU_HOT_FAST)
+#include <pthread.h>
+/* NFS #13: the TSD slot that holds each thread's &g_spu_hot_tls (spu_context.h spu_hot). Made before main;
+ * used only if pthread_getspecific and the inline TPIDRRO_EL0 read agree on a marker. */
+static long s_hot_key = -1;
+static int  s_hot_phase = -1;   /* SPU_FAST_TLS_PHASE: on only in PS3_AB phases of that parity */
+__attribute__((constructor)) static void spu_hot_key_init(void)
+{
+    pthread_key_t k;
+    if (pthread_key_create(&k, NULL) != 0) return;
+    void* const marker = (void*)(uintptr_t)0x5A17C0DEu;
+    pthread_setspecific(k, marker);
+    uintptr_t b;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(b));
+    void* got = ((void* const*)(b & ~(uintptr_t)7))[k];
+    const int ok = got == marker && pthread_getspecific(k) == marker;
+    pthread_setspecific(k, NULL);
+    if (ok) s_hot_key = (long)k;
+}
+/* First read on a thread, and every read while undecided (-2). The environment is read here, not in the
+ * constructor: the iOS shell sets it from a file in main. */
+spu_hot_tls* spu_hot_slow(void)
+{
+    spu_hot_tls* p = &g_spu_hot_tls;
+    if (__atomic_load_n(&g_spu_hot_key, __ATOMIC_RELAXED) == -2) {
+        static int once = 0;
+        const char* e = getenv("SPU_FAST_TLS");
+        const char* ph = getenv("SPU_FAST_TLS_PHASE");
+        long k = (e && *e == '0') ? -1 : s_hot_key;
+        if (k >= 0 && ph && (*ph == '0' || *ph == '1')) {
+            extern volatile int g_ab_phase;
+            s_hot_phase = *ph - '0';
+            if ((g_ab_phase & 1) != s_hot_phase) k = -1;
+        }
+        __atomic_store_n(&g_spu_hot_key, k, __ATOMIC_RELAXED);
+        if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "[spu] fast thread-locals %s (TSD slot %ld%s)\n",
+                    s_hot_key < 0 ? "unavailable" : (e && *e == '0') ? "off (SPU_FAST_TLS=0)" : "on",
+                    s_hot_key, s_hot_phase >= 0 ? ", phase switch" : "");
+    }
+    if (s_hot_key >= 0) pthread_setspecific((pthread_key_t)s_hot_key, p);
+    return p;
+}
+/* PS3_AB phase change (ppu_loader.cpp): SPU_FAST_TLS_PHASE turns the inline read on and off. Slots stay set. */
+void spu_hot_ab_phase(int phase)
+{
+    if (s_hot_phase < 0 || s_hot_key < 0) return;
+    __atomic_store_n(&g_spu_hot_key, (phase & 1) == s_hot_phase ? s_hot_key : -1, __ATOMIC_RELAXED);
+}
 #else
+void spu_hot_ab_phase(int phase) { (void)phase; }
+#endif
+#else
+static SPU_THREAD_LOCAL spu_irq_frame* g_irq_live[SPU_IRQ_LIVE_MAX];
 SPU_THREAD_LOCAL int g_irq_live_n;   /* v176: read by the inline drain fast path (spu_context.h) */
 #endif
 static int spu_irq_live_find(const spu_irq_frame* f)
@@ -125,8 +179,10 @@ void* volatile    g_pm_flow_ctx = 0;
 extern void spu_halt(spu_context*);
 /* Last 32 drain steps on this host thread (pc), for post-mortems of a run that
  * ended where it should not have (spurs_policy.c, [pm-end]). */
+#if !defined(SPU_HOT_TLS)   /* Apple: in the hot block (spu_context.h) */
 SPU_THREAD_LOCAL uint32_t g_spu_recent[32];   /* v30: shared with the inline spu_tlc */
 SPU_THREAD_LOCAL uint32_t g_spu_recent_n;
+#endif
 #define t_recent   g_spu_recent
 #define t_recent_n g_spu_recent_n
 unsigned spu_recent_pcs(uint32_t* out, unsigned max)

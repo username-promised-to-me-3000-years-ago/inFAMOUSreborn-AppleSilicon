@@ -4709,6 +4709,7 @@ extern "C" void ps3_ab_start(void)
 /* Apple port: the same PS3_AB phase clock on a pthread, so a phone test can flip <NAME>_PHASE switches inside one
  * run (cancels heat drift between runs). Phase index, PS3_AB_SEQ masks and PS3_ABX_SEQ bits as on Windows. */
 #include <pthread.h>
+extern "C" void spu_hot_ab_phase(int);   /* spu_drain.c: SPU_FAST_TLS_PHASE */
 static void* ab_thread_apple(void* p)
 {
     unsigned sec = (unsigned)(uintptr_t)p;
@@ -4727,6 +4728,9 @@ static void* ab_thread_apple(void* p)
     for (unsigned k = 0;; k++) {
         int m = masks[k % np];
         g_ab_phase = (int)k;
+#if defined(__APPLE__)
+        spu_hot_ab_phase((int)k);   /* SPU_FAST_TLS_PHASE */
+#endif
         if (nx) { const int x = xs[k % nx]; g_abx = x;
             fprintf(stderr, "[ABX] phase %u x 0x%02X (v132 factorial A/B bits)\n", k, x); }
         g_ab_mask = m;

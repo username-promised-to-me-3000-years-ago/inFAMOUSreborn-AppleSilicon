@@ -638,6 +638,9 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     const int lp_on = spu_laneprof_on();
     extern volatile long g_spurs_ppu_tw;   /* cellSpurs.c: > 0 while the PPU spins in a CTaskMgr wait */
     const int lp_tw = lp_on && g_spurs_ppu_tw > 0;
+#if defined(__APPLE__)
+    if (lp_on && !g_spu_lp_any) __atomic_store_n(&g_spu_lp_any, 1, __ATOMIC_SEQ_CST);   /* before .on (spu_laneprof.h) */
+#endif
     if (lp_on) { lp_saved = g_spu_lp; memset(&g_spu_lp, 0, sizeof g_spu_lp); lp_w = spu_lp_detail_this_run(); g_spu_lp.on = lp_w != 0; lp_t0 = __rdtsc(); }
     if (lp_on) { lc_start(); if (!((s_lc_seen >> (wid & 15)) & 1)) __atomic_or_fetch(&s_lc_seen, 1L << (wid & 15), __ATOMIC_RELAXED);
                  __atomic_add_fetch(&s_lc_active[wid & 15], 1, __ATOMIC_RELAXED); }   /* v147 [LANECONC] */

@@ -287,8 +287,12 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
     /* v103A [VRAM-DMA]: count SPU transfers touching RSX local memory (fact 63). */
     if (__builtin_expect(((uint32_t)ea >> 28) == 0xCu, 0))
         gcm_note_spu_vram_dma(mfc_is_put(cmd), (uint32_t)ea, size, spu->image_id);
-    spu_dmastat_tls* st = &g_spu_dmastat;
     const int dmastat = __builtin_expect(g_spu_dmastat_enabled, 0);
+#if defined(__APPLE__)   /* NFS #13: no thread-local call (_tlv_get_addr) on every DMA when [DMASTAT] is off */
+    spu_dmastat_tls* st = dmastat ? &g_spu_dmastat : (spu_dmastat_tls*)0;
+#else
+    spu_dmastat_tls* st = &g_spu_dmastat;
+#endif
     if (dmastat && size <= 128u) st->n_small++;
     if (mfc_is_get(cmd)) {
         if (dmastat) { st->n_get++; st->b_get += size; }
@@ -372,7 +376,13 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         __thread
 #endif
         int g_spu_async_task_tls;   /* v117 FIOSREQ: the FIOS task's DMAs */
-        if (g_spu_async_task_tls) { extern void ps3_fiosreq_dma(uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t*);
+#if defined(__APPLE__)   /* NFS #13: FIOSREQ only (ps3_fiosreq_dma returns at once without it): skip the thread-local */
+        extern int g_fiosreq_on;
+        if (__builtin_expect(g_fiosreq_on, 0) && g_spu_async_task_tls)
+#else
+        if (g_spu_async_task_tls)
+#endif
+                                  { extern void ps3_fiosreq_dma(uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t*);
                                     ps3_fiosreq_dma(cmd, lsa, (uint32_t)ea, size, spu->ls); } }
     if (spu_dma_fast_now()) return mfc_do_transfer_fast(spu, lsa, ea, size, cmd);   /* v102 */
     /* SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers
@@ -1447,8 +1457,17 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
      * zero, and the main thread waited on that job list forever. Now: per host
      * thread, and never for a policy-module context (a persistent PM polls by
      * design). SPU_DMA_REPEAT_PM=1 restores the PM check. */
-    { static SPU_THREAD_LOCAL uint32_t s_last_ea, s_last_lsa, s_rep;
+    {
+#if defined(SPU_HOT_TLS)   /* Apple: in the hot block (spu_context.h, NFS #13); same per-thread values */
+      spu_hot_tls* const h_ = &SPU_HOT;
+#  define s_last_ea  (h_->rep_ea)
+#  define s_last_lsa (h_->rep_lsa)
+#  define s_rep      (h_->rep_n)
+#  define s_last_ctx (h_->rep_ctx)
+#else
+      static SPU_THREAD_LOCAL uint32_t s_last_ea, s_last_lsa, s_rep;
       static SPU_THREAD_LOCAL const void* s_last_ctx;
+#endif
       static uint32_t s_limit = 0;
       static int s_pm_too = -1;
       if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
@@ -1466,7 +1485,14 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
               fflush(stderr);
               spu_halt(spu);
           }
-      } else { s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_last_ctx = (const void*)spu; s_rep = 0; } }
+      } else { s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_last_ctx = (const void*)spu; s_rep = 0; }
+#if defined(SPU_HOT_TLS)
+#  undef s_last_ea
+#  undef s_last_lsa
+#  undef s_rep
+#  undef s_last_ctx
+#endif
+    }
 
     /* Mark tag as in-progress */
     mfc->tag_completed &= ~(1u << tag);

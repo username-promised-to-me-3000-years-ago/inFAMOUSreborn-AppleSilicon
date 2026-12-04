@@ -125,14 +125,30 @@ static inline int ll_count(void)
 }
 static inline unsigned ll_idx(uint32_t ea) { return (ll_count() == 1) ? 0u : ((ea >> 7) & (LL_STRIPES - 1)); }
 static __thread char t_ll_name[32];
-static inline const char* ll_me(void)
+static __attribute__((noinline)) const char* ll_me_slow(void)
 {
-    if (__builtin_expect(!t_ll_name[0], 0)) {
+    if (!t_ll_name[0]) {
         pthread_getname_np(pthread_self(), t_ll_name, sizeof t_ll_name);
         if (!t_ll_name[0]) { uint64_t tid = 0; pthread_threadid_np(NULL, &tid); snprintf(t_ll_name, sizeof t_ll_name, "tid%llu", (unsigned long long)tid); }
     }
     return t_ll_name;
 }
+#if defined(SPU_HOT_FAST)
+/* NFS #13: the name pointer lives in the hot thread block (one TSD load) instead of a
+ * __thread lookup (_tlv_get_addr call) on every lock-line acquire. */
+static inline const char* ll_me(void)
+{
+    spu_hot_tls* const h = &SPU_HOT;
+    if (__builtin_expect(!h->lln, 0)) h->lln = (void*)ll_me_slow();
+    return (const char*)h->lln;
+}
+#else
+static inline const char* ll_me(void)
+{
+    if (__builtin_expect(!t_ll_name[0], 0)) return ll_me_slow();
+    return t_ll_name;
+}
+#endif
 static inline void ll_pause(void)
 {
 #if defined(__aarch64__)
@@ -237,8 +253,26 @@ static volatile uint64_t s_coh_active[SPU_COH_MAX_CTX / 64];
  * spu_context itself.  Cache recent ctx->slot mappings per host worker instead;
  * the pointer is validated against the registry to make reuse/unregister safe. */
 typedef struct { spu_context* ctx; int slot; } CohTlsEnt;
+#if !defined(SPU_HOT_FAST)
 static SPU_THREAD_LOCAL CohTlsEnt t_coh_slots[16];
 static SPU_THREAD_LOCAL unsigned t_coh_slot_next;
+#else
+/* NFS #13: reach the per-thread slot cache through the hot thread block (one TSD load). */
+typedef struct { CohTlsEnt e[16]; unsigned next; } CohTls;
+static SPU_THREAD_LOCAL CohTls t_coh;
+static inline __attribute__((always_inline)) CohTls* coh_tls(void)
+{
+    spu_hot_tls* const h = &SPU_HOT;
+    if (__builtin_expect(!h->coh, 0)) h->coh = &t_coh;
+    return (CohTls*)h->coh;
+}
+#  define COH_SLOTS (coh_tls()->e)
+#  define COH_NEXT  (coh_tls()->next)
+#endif
+#if !defined(SPU_HOT_FAST)
+#  define COH_SLOTS t_coh_slots
+#  define COH_NEXT  t_coh_slot_next
+#endif
 
 unsigned long g_spu_lr_raise = 0;
 
@@ -290,9 +324,10 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 
     if (!ctx) return;
     int slot = -1;
+    CohTlsEnt* const cs = COH_SLOTS;
     for (int k = 0; k < 16; k++) {
-        int s = t_coh_slots[k].slot;
-        if (t_coh_slots[k].ctx == ctx && s >= 0 && s < SPU_COH_MAX_CTX &&
+        int s = cs[k].slot;
+        if (cs[k].ctx == ctx && s >= 0 && s < SPU_COH_MAX_CTX &&
             __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx) { slot = s; break; }
     }
     if (slot < 0) for (int i = 0; i < SPU_COH_MAX_CTX; i++) {
@@ -313,8 +348,8 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     }
     if (slot >= 0) {
         { const uint32_t lv = line + 1u; if (s_coh_rline[slot] != lv) s_coh_rline[slot] = lv; }   /* v221A: always kept */
-        unsigned c = t_coh_slot_next++ & 15u;
-        t_coh_slots[c].ctx = ctx; t_coh_slots[c].slot = slot;
+        unsigned c = COH_NEXT++ & 15u;
+        cs[c].ctx = ctx; cs[c].slot = slot;
         __atomic_fetch_or(&s_coh_active[slot >> 6], 1ull << (slot & 63), __ATOMIC_RELAXED);
         return;
     }
@@ -331,9 +366,10 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 void spu_coh_release(spu_context* ctx)
 {
     if (!ctx) return;
+    CohTlsEnt* const cs = COH_SLOTS;
     for (int k = 0; k < 16; k++) {
-        int s = t_coh_slots[k].slot;
-        if (t_coh_slots[k].ctx == ctx && s >= 0 && s < SPU_COH_MAX_CTX &&
+        int s = cs[k].slot;
+        if (cs[k].ctx == ctx && s >= 0 && s < SPU_COH_MAX_CTX &&
             __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx) {
             __atomic_fetch_and(&s_coh_active[s >> 6], ~(1ull << (s & 63)), __ATOMIC_RELAXED);
             return;
@@ -371,7 +407,7 @@ void spu_coh_unregister(spu_context* ctx)
             __atomic_fetch_and(&s_coh_active[i >> 6], ~(1ull << (i & 63)), __ATOMIC_RELAXED);
             s_coh_ctxs[i] = NULL; break;
         }
-    for (int k = 0; k < 16; k++) if (t_coh_slots[k].ctx == ctx) t_coh_slots[k].ctx = NULL;
+    for (int k = 0; k < 16; k++) if (COH_SLOTS[k].ctx == ctx) COH_SLOTS[k].ctx = NULL;
     spu_lockline_unlock();
 }
 

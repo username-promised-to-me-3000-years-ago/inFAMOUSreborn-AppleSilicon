@@ -793,11 +793,51 @@ void spu_indirect_branch(spu_context* ctx);
 typedef struct spu_hot_tls {
     void (*tramp)(spu_context*);
     int    irq_live_n;
+    /* Fast thread-locals (12-03, NFS #13): the runtime's hottest per-thread values, read through spu_hot().
+     * Mac profile: _tlv_get_addr was the top leaf, 6.35 % of all samples; these sites were ~55 % of it. */
+    void*        mc_ctx;           /* spu_channels.c mfc_for: one-entry ctx -> MFC slot cache */
+    int          mc_slot;          /*   (slot + 1; 0 = none)                                   */
+    uint32_t     rep_ea, rep_lsa, rep_n;   /* spu_dma.h mfc_submit: repeat breaker            */
+    const void*  rep_ctx;
+    uint32_t     recent_n;         /* spu_drain.c: last 32 drain pcs (g_spu_recent)            */
+    uint32_t     recent[32];
+    void*        irq_live[64];     /* spu_drain.c: live irq frames (g_irq_live)                */
+    void*        ib;               /* spu_channels.c: this thread's t_ib / t_spu_lk caches     */
+    void*        lk;
+    void*        coh;              /* spu_coherency.c: t_coh_slots                              */
+    void*        lln;              /* spu_coherency.c: t_ll_name (lock-line owner name)          */
 } spu_hot_tls;
 extern __thread spu_hot_tls g_spu_hot_tls;
 #  define SPU_HOT_TLS 1
 #  define SPU_HOT_TLS_DEFINE __thread spu_hot_tls g_spu_hot_tls
-#  define g_spu_trampoline_fn (g_spu_hot_tls.tramp)
+#  if defined(__aarch64__) && defined(__clang__) && !defined(SPU_HOT_TLV)
+/* NFS #13 (Apple arm64): each __thread read is a call to _tlv_get_addr. The block's address is also kept in a
+ * pthread TSD slot of our own and read inline: TPIDRRO_EL0 (low 3 bits = CPU number) is this thread's TSD base,
+ * slot k at base[k] -- what pthread_getspecific does. Same storage, same values; only the lookup changed.
+ * g_spu_hot_key: >= 0 the slot (checked against pthread_getspecific at start), -1 off (SPU_FAST_TLS=0, or the
+ * off phase of SPU_FAST_TLS_PHASE), -2 not decided yet. A thread's slot is filled on its first read
+ * (spu_hot_slow, spu_drain.c). -DSPU_HOT_TLV = plain __thread reads. */
+SPU_GATE long g_spu_hot_key = -2;
+spu_hot_tls* spu_hot_slow(void);
+static inline __attribute__((always_inline)) spu_hot_tls* spu_hot(void)
+{
+    const long k = g_spu_hot_key;
+    if (__builtin_expect(k >= 0, 1)) {
+        uintptr_t b;
+        __asm__("mrs %0, tpidrro_el0" : "=r"(b));
+        spu_hot_tls* p = ((spu_hot_tls* const*)(b & ~(uintptr_t)7))[k];
+        if (__builtin_expect(p != 0, 1)) return p;
+        return spu_hot_slow();
+    }
+    if (k == -1) return &g_spu_hot_tls;
+    return spu_hot_slow();
+}
+#    define SPU_HOT_FAST 1
+#    define SPU_HOT (*spu_hot())
+#  else
+#    define SPU_HOT g_spu_hot_tls
+#  endif
+#  define g_spu_trampoline_fn (SPU_HOT.tramp)
 #else
 extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
 #endif
@@ -845,8 +885,13 @@ SPU_GATE int      g_spu_tlc_slow     = -1;  /* -1 = not initialised, 0 fast, 1 f
 SPU_GATE unsigned g_spu_stack_reset_n = 0;  /* spu_register_stack_reset_entry count */
 SPU_GATE uint32_t g_spu_depth_lim    = 0;   /* SPU_HOST_DEPTH_MAX (0 = not initialised) */
 SPU_GATE int      g_spu_tailret      = -1;  /* SPU_TAILRET (-1 = not initialised) */
+#if defined(SPU_HOT_TLS)
+#  define g_spu_recent   (SPU_HOT.recent)     /* Apple: in the hot block */
+#  define g_spu_recent_n (SPU_HOT.recent_n)
+#else
 extern SPU_THREAD_LOCAL uint32_t g_spu_recent[32];   /* spu_drain.c ring ([pm-end]) */
 extern SPU_THREAD_LOCAL uint32_t g_spu_recent_n;
+#endif
 void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*));
 void spu_ls0_job_end(spu_context* ctx);              /* LS-0 job completion: log + halt */
 static inline void spu_depth_guard_fast(spu_context* ctx)
@@ -1008,7 +1053,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc);
  * the real function. -DSPU_DRAIN_CALL_OUTLINE restores a plain call everywhere. */
 SPU_GATE int g_spu_drain_fastret_pub = -1;          /* mirror of spu_drain.c s_drain_fastret */
 #if defined(SPU_HOT_TLS)
-#  define g_irq_live_n (g_spu_hot_tls.irq_live_n)  /* Apple: next to g_spu_trampoline_fn (see above) */
+#  define g_irq_live_n (SPU_HOT.irq_live_n)  /* Apple: next to g_spu_trampoline_fn (see above) */
 #else
 extern SPU_THREAD_LOCAL int g_irq_live_n;            /* spu_drain.c: irq frames registered on this thread */
 #endif

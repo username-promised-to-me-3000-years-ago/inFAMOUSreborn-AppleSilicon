@@ -261,7 +261,7 @@ void spu_halt(spu_context* ctx)
                 ctx->gpr[80]._u32[0], ctx->gpr[85]._u32[0]);
         fflush(stderr);
       } }
-    if (s_spu_halt_armed) { s_spu_halt_armed = 0; g_spu_lp.halt_t0 = g_spu_lp.on ? __rdtsc() : 0; spu_halt_jump(1); }
+    if (s_spu_halt_armed) { s_spu_halt_armed = 0; if (SPU_LP_ANY()) g_spu_lp.halt_t0 = g_spu_lp.on ? __rdtsc() : 0; spu_halt_jump(1); }
 }
 
 /* Diagnostic: dump the taskset-policy scheduler's working tables (LS 0x2700..)
@@ -465,8 +465,10 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
     case 1:
         spu_irq_live_reset(irq_live_mark);   /* frames armed in this run are dead */
         halted = 1;
-        if (g_spu_lp.halt_t0) { spu_lp_raw_end(g_spu_lp.halt_t0, LP_HALT); g_spu_lp.halt_t0 = 0; }   /* v96a: longjmp cost */
-        g_spu_lp.depth = 0;
+        if (SPU_LP_ANY()) {   /* Apple: skipped while no thread can have LANEPROF on (spu_laneprof.h) */
+            if (g_spu_lp.halt_t0) { spu_lp_raw_end(g_spu_lp.halt_t0, LP_HALT); g_spu_lp.halt_t0 = 0; }   /* v96a: longjmp cost */
+            g_spu_lp.depth = 0;
+        }
         g_spu_trampoline_fn = 0;
         break;
     case 2:
@@ -563,12 +565,13 @@ static mfc_engine* mfc_for(spu_context* ctx)
      * and was a linear scan of the slot table (10-18% of SPU threads). A hit is
      * validated against the slot's owner, so a released/reused slot just misses. */
 #if defined(__APPLE__)
-    /* Apple: each thread-local read is a call (_tlv_get_addr), so keep both in one struct (one call). */
-    static SPU_TLS struct { spu_context* ctx; int slot; } t_mc = { NULL, -1 };
-    if (ctx == t_mc.ctx && t_mc.slot >= 0 && s_mfc_slots[t_mc.slot].ctx == ctx)
-        return &s_mfc_slots[t_mc.slot].mfc;
+    /* Apple: each thread-local read is a call (_tlv_get_addr); the cache lives in the hot block (spu_context.h,
+     * NFS #13: read inline from a TSD slot). mc_slot is slot + 1, so a fresh block (zeroed) is "no entry". */
+    spu_hot_tls* const h = &SPU_HOT;
+    if (ctx == h->mc_ctx && h->mc_slot > 0 && s_mfc_slots[h->mc_slot - 1].ctx == ctx)
+        return &s_mfc_slots[h->mc_slot - 1].mfc;
     for (int i = 0; i < SPU_MAX_CONTEXTS; i++)
-        if (s_mfc_slots[i].ctx == ctx) { t_mc.ctx = ctx; t_mc.slot = i;
+        if (s_mfc_slots[i].ctx == ctx) { h->mc_ctx = ctx; h->mc_slot = i + 1;
             return &s_mfc_slots[i].mfc; }
 #else
     static SPU_TLS spu_context* t_mctx; static SPU_TLS int t_mslot = -1;
@@ -1054,7 +1057,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
               spu_llar_acquire();
               yz_lockstep_tick(ctx);
               memcpy(ls, ctx->resv_line, MFC_ATOMIC_LINE);
-              if (g_spu_lp.on) { g_spu_lp.llar++; g_spu_lp.llar_rep++; }
+              if (SPU_LP_ANY() && g_spu_lp.on) { g_spu_lp.llar++; g_spu_lp.llar_rep++; }
               ctx->atomic_stat = 4;
               if (!spu_fast_runtime()) ctx->dbg_getllar++;
               return 1;
@@ -1101,7 +1104,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * wakes anybody. Snapshotting from `ls` makes a later store leave BOTH
          * stale, which is exactly what makes the lost-reservation event fire. */
         memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
-        if (g_spu_lp.on) {   /* v96a [LANEPROF]: is this lane re-polling a line nothing changed? */
+        if (SPU_LP_ANY() && g_spu_lp.on) {   /* v96a [LANEPROF]: is this lane re-polling a line nothing changed? */
             static SPU_THREAD_LOCAL uint32_t t_pea[4]; static SPU_THREAD_LOCAL uint8_t t_pln[4][MFC_ATOMIC_LINE];
             static SPU_THREAD_LOCAL unsigned t_pnext;
             int k = 0; while (k < 4 && t_pea[k] != ea + 1u) k++;
@@ -2319,7 +2322,14 @@ spu_fn spu_rc_select(spu_fn f) { return spu_rc_active() ? spu_rc_map(f) : f; }
 /* v143: misses are cached too, tagged with the registry generation (g_spu_fn_reg_gen, bumped on every
  * registration), so a later registration invalidates them. play142 profile: the dispatcher tries the
  * resident overlay first and every PM-code dispatch (pc < 0x4000) MISSED there -> a chain walk each time. */
-static SPU_THREAD_LOCAL struct { uint32_t addr; int img; spu_fn fn; int rc; uint32_t gen; int valid; } t_spu_lk[SPU_LK_N];
+typedef struct { uint32_t addr; int img; spu_fn fn; int rc; uint32_t gen; int valid; } spu_lk_ent;
+static SPU_THREAD_LOCAL spu_lk_ent t_spu_lk[SPU_LK_N];
+#if defined(SPU_HOT_FAST)   /* NFS #13: the table's address from the hot block (inline TSD read), filled once per thread */
+static inline __attribute__((always_inline)) spu_lk_ent* spu_lk_tab(void)
+{ spu_hot_tls* const h = &SPU_HOT; if (__builtin_expect(!h->lk, 0)) h->lk = t_spu_lk; return (spu_lk_ent*)h->lk; }
+#else
+#  define spu_lk_tab() (t_spu_lk)
+#endif
 extern volatile uint32_t g_spu_fn_reg_gen;
 static spu_fn spu_lookup_slow(uint32_t addr, int image_id);
 spu_fn spu_lookup(uint32_t addr, int image_id)
@@ -2330,13 +2340,14 @@ spu_fn spu_lookup(uint32_t addr, int image_id)
     if (!s_on) { spu_fn f0 = spu_lookup_slow(addr, image_id); return rc ? spu_rc_map(f0) : f0; }
     uint32_t k = ((addr >> 2) ^ ((uint32_t)image_id * 0x9E3779B1u)) & (SPU_LK_N - 1);
     const uint32_t gen = g_spu_fn_reg_gen;
-    if (t_spu_lk[k].valid && t_spu_lk[k].addr == addr && t_spu_lk[k].img == image_id && t_spu_lk[k].rc == rc &&
-        (t_spu_lk[k].fn || t_spu_lk[k].gen == gen))
-        return t_spu_lk[k].fn;
+    spu_lk_ent* const lkt = spu_lk_tab();
+    if (lkt[k].valid && lkt[k].addr == addr && lkt[k].img == image_id && lkt[k].rc == rc &&
+        (lkt[k].fn || lkt[k].gen == gen))
+        return lkt[k].fn;
     spu_fn f = spu_lookup_slow(addr, image_id);
     if (f && rc) f = spu_rc_map(f);
-    t_spu_lk[k].addr = addr; t_spu_lk[k].img = image_id; t_spu_lk[k].fn = f; t_spu_lk[k].rc = rc;
-    t_spu_lk[k].gen = gen; t_spu_lk[k].valid = 1;
+    lkt[k].addr = addr; lkt[k].img = image_id; lkt[k].fn = f; lkt[k].rc = rc;
+    lkt[k].gen = gen; lkt[k].valid = 1;
     return f;
 }
 static spu_fn spu_lookup_slow(uint32_t addr, int image_id)
@@ -3444,7 +3455,14 @@ void spu_wws_jobapi_trace(spu_context* ctx)
 #include "spu_ibf.h"   /* v177: g_spu_ibf */
 static int s_ib_fast = -1;
 #define SPU_IB_N 1024
-static SPU_THREAD_LOCAL struct { uint32_t pc; int img, ovl, rc; uint32_t gen; spu_fn fn; } t_ib[SPU_IB_N];
+typedef struct { uint32_t pc; int img, ovl, rc; uint32_t gen; spu_fn fn; } spu_ib_ent;
+static SPU_THREAD_LOCAL spu_ib_ent t_ib[SPU_IB_N];
+#if defined(SPU_HOT_FAST)   /* NFS #13: as spu_lk_tab */
+static inline __attribute__((always_inline)) spu_ib_ent* spu_ib_tab(void)
+{ spu_hot_tls* const h = &SPU_HOT; if (__builtin_expect(!h->ib, 0)) h->ib = t_ib; return (spu_ib_ent*)h->ib; }
+#else
+#  define spu_ib_tab() (t_ib)
+#endif
 static __attribute__((noinline)) int spu_ib_fast_init(void)   /* v183: keep its getenv code out of the hot entry */
 {
     const char* e = getenv("SPU_IB_FAST");
@@ -3525,12 +3543,13 @@ spu_fn spu_ib_lean_resolve(spu_context* ctx)
     const int rc = (s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active();
     const uint32_t gen = g_spu_fn_reg_gen;
     const uint32_t k = ((pc >> 2) ^ ((uint32_t)img * 0x9E3779B1u) ^ ((uint32_t)ovl * 0x85EBCA6Bu)) & (SPU_IB_N - 1);
-    if (t_ib[k].fn && t_ib[k].pc == pc && t_ib[k].img == img && t_ib[k].ovl == ovl &&
-        t_ib[k].gen == gen && t_ib[k].rc == rc)
-        return t_ib[k].fn;
+    spu_ib_ent* const ibt = spu_ib_tab();
+    if (ibt[k].fn && ibt[k].pc == pc && ibt[k].img == img && ibt[k].ovl == ovl &&
+        ibt[k].gen == gen && ibt[k].rc == rc)
+        return ibt[k].fn;
     spu_fn fn = ovl ? spu_lookup(pc, ovl) : NULL;
     if (!fn) fn = spu_lookup(pc, img);
-    if (fn) { t_ib[k].pc = pc; t_ib[k].img = img; t_ib[k].ovl = ovl; t_ib[k].gen = gen; t_ib[k].rc = rc; t_ib[k].fn = fn; }
+    if (fn) { ibt[k].pc = pc; ibt[k].img = img; ibt[k].ovl = ovl; ibt[k].gen = gen; ibt[k].rc = rc; ibt[k].fn = fn; }
     return fn;
 }
 void spu_indirect_branch(spu_context* ctx)
@@ -3558,13 +3577,14 @@ void spu_indirect_branch(spu_context* ctx)
             const uint32_t gen = g_spu_fn_reg_gen;
             const uint32_t k = ((pc >> 2) ^ ((uint32_t)img * 0x9E3779B1u) ^ ((uint32_t)ovl * 0x85EBCA6Bu)) & (SPU_IB_N - 1);
             spu_fn fn;
-            if (t_ib[k].fn && t_ib[k].pc == pc && t_ib[k].img == img && t_ib[k].ovl == ovl &&
-                t_ib[k].gen == gen && t_ib[k].rc == rc) {
-                fn = t_ib[k].fn;
+            spu_ib_ent* const ibt = spu_ib_tab();
+            if (ibt[k].fn && ibt[k].pc == pc && ibt[k].img == img && ibt[k].ovl == ovl &&
+                ibt[k].gen == gen && ibt[k].rc == rc) {
+                fn = ibt[k].fn;
             } else {
                 fn = ovl ? spu_lookup(pc, ovl) : NULL;
                 if (!fn) fn = spu_lookup(pc, img);
-                if (fn) { t_ib[k].pc = pc; t_ib[k].img = img; t_ib[k].ovl = ovl; t_ib[k].gen = gen; t_ib[k].rc = rc; t_ib[k].fn = fn; }
+                if (fn) { ibt[k].pc = pc; ibt[k].img = img; ibt[k].ovl = ovl; ibt[k].gen = gen; ibt[k].rc = rc; ibt[k].fn = fn; }
             }
             if (fn) {
                 if (s_stack_reset_count && ctx->host_depth && !ctx->policy_mode)
@@ -4426,6 +4446,9 @@ SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls = 0;
 volatile int g_v242a_llspin = 0;                                  /* v242A V242A_LLSPIN, set by cellSpurs.c (0 = old) */
 volatile unsigned g_v242a_ll_cv = 50000u, g_v242a_ll_y = 2000u;   /* v242A thresholds (cellSpurs.c sets them) */
 SPU_THREAD_LOCAL spu_laneprof_tls g_spu_lp;   /* v96a [LANEPROF] */
+#if defined(__APPLE__)
+int g_spu_lp_any = 0;   /* spu_laneprof.h: set before any g_spu_lp.on */
+#endif
 
 /* v102 SPU_DMA_FAST (spu_dma.h mfc_do_transfer_fast / mfc_submit): on unless SPU_DMA_FAST=0 or
  * any env the old path's probes act on is set (those keep the old path for the whole run). */

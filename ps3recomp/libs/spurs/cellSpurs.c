@@ -6309,10 +6309,16 @@ s32 _cellSpursLFQueueInitialize(u64 owner_ea, u64 queue_ea, u64 buffer_ea,
  * with the first 32 bytes of its source (GET: main memory; PUT: local store). Goal: replace the task's
  * ~1.8 ms emulated psarc block decompress with a native zlib inflate. */
 static FILE* s_rq; static int s_rq_n = -1; static volatile long s_rq_dma;
+#if defined(__APPLE__)
+int g_fiosreq_on = 0;   /* spu_dma.h: the DMA hook reads its thread-local only once this is set (NFS #13) */
+#endif
 static int fiosreq_on(void)
 {
     if (s_rq_n < 0) { const char* e = getenv("FIOSREQ"); s_rq_n = 0;
         if (e && *e == '1') { s_rq = fopen("fios_req.txt", "w");
+#if defined(__APPLE__)
+            if (s_rq) g_fiosreq_on = 1;
+#endif
             if (s_rq) fprintf(stderr, "[FIOSREQ] v117 capturing the first 40 FIOS requests -> fios_req.txt\n"); } }
     return s_rq != NULL && s_rq_n <= 40;
 }
