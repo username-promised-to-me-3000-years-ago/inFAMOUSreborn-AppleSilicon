@@ -12,7 +12,11 @@
  *
  * "RenderScale": percent of the PS3's 720p the game draws at (100 default;
  * 87.5, 75, 62.5, 50 = 630p, 540p, 450p, 360p), upscaled to the screen
- * (rsx_draw_engine.c RENDER_SCALE). Read at start: a change needs a restart.
+ * (rsx_draw_engine.c RENDER_SCALE). Changes at once: the app runs with
+ * RENDER_SCALE_LIVE=1 (NFS port #9; not with RENDER_SCALE_PHASE, an A/B
+ * test of its own), and the display-size targets are remade at the new size
+ * at the next frame. RENDER_SCALE_LIVE=0 in the environment: read at start
+ * only, as before.
  *
  * "Upscaling": 1 MetalFX (default on iOS), 0 plain linear (METALFX).
  *
@@ -28,6 +32,9 @@
 extern "C" void rsx_engine_set_shadow_maps(int n);
 extern "C" int  rsx_engine_shadow_maps(void);
 extern "C" void rsx_metal_set_metalfx(int on);
+extern "C" void rsx_engine_set_render_scale(double percent);
+extern "C" int  rsx_engine_render_scale_live(void);
+extern "C" double rsx_engine_render_scale_pc(void);
 extern "C" volatile int g_ui_fps_cap;   /* rsx_ui_overlay.c: -2 unset, 0 off, else fps */
 
 enum { PORT_GFX_SHADOWS_OFF = 0, PORT_GFX_SHADOWS_NEAR = 1, PORT_GFX_SHADOWS_ON = 2 };
@@ -91,9 +98,18 @@ static long s_port_gfx_applied = -1;
 static long s_port_gfx_up_applied = -1;
 static double s_port_gfx_rs_applied = -1;
 
+/* Resolution changes in game (rsx_draw_engine.c RENDER_SCALE_LIVE). At
+ * start, before the engine reads its settings; a value in the environment
+ * wins. */
+static inline void port_gfx_live_env(void)
+{
+    if (!getenv("RENDER_SCALE_PHASE")) setenv("RENDER_SCALE_LIVE", "1", 0);
+}
+
 /* At start, before launch.env. */
 static inline void port_gfx_apply_env(void)
 {
+    port_gfx_live_env();
     const double rs = port_gfx_saved_render_scale();
     s_port_gfx_rs_applied = rs;
     if (rs > 0 && rs < 100.0 && !getenv("RENDER_SCALE")) {
@@ -148,7 +164,11 @@ static inline void port_gfx_apply_live(void)
     const double rs = port_gfx_saved_render_scale();
     if (rs != s_port_gfx_rs_applied) {
         s_port_gfx_rs_applied = rs;
-        fprintf(stderr, "[gfx] Resolution: %g%% saved; applies at the next start\n", rs);
+        if (rsx_engine_render_scale_live()) {
+            rsx_engine_set_render_scale(rs > 0 ? rs : 100.0);
+            fprintf(stderr, "[gfx] Resolution: %g%% of 720p (changed)\n", rs > 0 ? rs : 100.0);
+        } else
+            fprintf(stderr, "[gfx] Resolution: %g%% saved; applies at the next start\n", rs);
     }
     const long sh = port_gfx_saved_shadows();
     if (sh < 0 || sh == s_port_gfx_applied) return;
@@ -174,6 +194,15 @@ static inline void port_gfx_set_frame_rate(long fr, bool save)
     g_ui_fps_cap = (int)fr;
     if (fr) fprintf(stderr, "[gfx] Frame rate: %ld fps (menu)\n", fr);
     else fprintf(stderr, "[gfx] Frame rate: unlocked (menu)\n");
+}
+
+/* macOS menu: resolution now (when it can change in game) and save. */
+static inline void port_gfx_set_render_scale(double rs, bool save)
+{
+    if (save) [NSUserDefaults.standardUserDefaults setDouble:rs forKey:@"RenderScale"];
+    s_port_gfx_rs_applied = rs;
+    rsx_engine_set_render_scale(rs);
+    fprintf(stderr, "[gfx] Resolution: %g%% of 720p (menu)\n", rs);
 }
 
 /* The frame cap the game runs with, in fps (0 = unlocked). */

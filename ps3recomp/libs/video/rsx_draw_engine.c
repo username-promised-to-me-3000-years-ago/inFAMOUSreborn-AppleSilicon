@@ -608,9 +608,64 @@ static int s_rs_k = -1;   /* scale = s_rs_k / 80; 80 = off */
 static int s_rs_phase = -1;
 static float s_rs = 1.0f;
 static u32 s_rs_w, s_rs_h;
+/* RENDER_SCALE_LIVE=1 (NFS): the host may change the scale while the game
+ * runs (rsx_engine_set_render_scale). Every fragment program then carries the
+ * WPOS rewrite (fp_alpha.w is 1 at full size), and display-size targets are
+ * remade at the new size the next time they are bound, as with
+ * RENDER_SCALE_PHASE. A request is taken at the next present. */
+static int s_rs_live;
+static volatile int s_rs_live_req = -1, s_rs_live_k = 80;
+void rsx_engine_set_render_scale(double pc)
+{
+    if (!(pc >= 25.0)) pc = 25.0;
+    if (pc > 100.0) pc = 100.0;
+    int k = (int)(pc * 0.8 + 0.5);
+    if (k < 20) k = 20;
+    if (k > 80) k = 80;
+    __atomic_store_n(&s_rs_live_req, k, __ATOMIC_RELEASE);
+}
+/* Test: RENDER_SCALE_SCRIPT="<secs>:<percent>,..." (with RENDER_SCALE_LIVE=1)
+ * asks for that scale at those seconds after the first present, as the menus do. */
+static void eng_rscale_script(void)
+{
+    static const char* s_sc = (const char*)1;
+    static double s_t0;
+    if (s_sc == (const char*)1) {
+        s_sc = getenv("RENDER_SCALE_SCRIPT");
+        if (s_sc && !*s_sc) s_sc = NULL;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        s_t0 = ts.tv_sec + ts.tv_nsec * 1e-9;
+    }
+    if (!s_sc) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const double now = ts.tv_sec + ts.tv_nsec * 1e-9 - s_t0;
+    char* end;
+    const double at = strtod(s_sc, &end);
+    if (end == s_sc || *end != ':') { s_sc = NULL; return; }
+    if (now < at) return;
+    const double pc = strtod(end + 1, &end);
+    fprintf(stderr, "[rsx engine] RENDER_SCALE_SCRIPT: %.0f s: ask %.1f%%\n", now, pc);
+    rsx_engine_set_render_scale(pc);
+    s_sc = *end == ',' ? end + 1 : NULL;
+}
+/* Called once per presented frame on the render thread. */
+static void eng_rscale_take_request(void)
+{
+    if (!s_rs_live) return;
+    eng_rscale_script();
+    const int k = __atomic_exchange_n(&s_rs_live_req, -1, __ATOMIC_ACQUIRE);
+    if (k < 0 || k == s_rs_live_k) return;
+    s_rs_live_k = k;
+    fprintf(stderr, "[rsx engine] RENDER_SCALE now %.1f%%: %ux%u targets drawn at %ux%u\n",
+            k * 1.25, g.width, g.height, (g.width * (u32)k + 40u) / 80u, (g.height * (u32)k + 40u) / 80u);
+}
 static void eng_rscale_init(void)
 {
     if (__builtin_expect(s_rs_k >= 0, 1)) return;
+    const char* lv = getenv("RENDER_SCALE_LIVE");
+    s_rs_live = lv && *lv == '1';
     const char* ph = getenv("RENDER_SCALE_PHASE");
     if (ph && (*ph == '0' || *ph == '1')) s_rs_phase = *ph - '0';
     const char* e = getenv("RENDER_SCALE");
@@ -627,12 +682,31 @@ static void eng_rscale_init(void)
         fprintf(stderr, "[rsx engine] RENDER_SCALE %.1f%%: %ux%u targets drawn at %ux%u%s\n",
                 (double)s_rs * 100.0, g.width, g.height, s_rs_w, s_rs_h,
                 s_rs_phase < 0 ? "" : s_rs_phase ? " (odd A/B phases)" : " (even A/B phases)");
+    s_rs_live_k = s_rs_k;
+    if (s_rs_live) fprintf(stderr, "[rsx engine] RENDER_SCALE_LIVE: scale may change in game\n");
 }
-int rsx_engine_render_scaled(void) { eng_rscale_init(); return s_rs_k != 80; }
+int rsx_engine_render_scaled(void) { eng_rscale_init(); return s_rs_k != 80 || s_rs_live; }
+/* For the present: is the game image drawn below 720p now? With
+ * RENDER_SCALE_LIVE at 100% the present stays the plain one, as without it. */
+int rsx_engine_render_scaled_now(void)
+{
+    eng_rscale_init();
+    return s_rs_live ? s_rs_live_k != 80 : s_rs_k != 80;
+}
+/* For the settings: can the scale change in game, and the scale in percent
+ * (a change asked for and not yet taken counts). */
+int rsx_engine_render_scale_live(void) { eng_rscale_init(); return s_rs_live; }
+double rsx_engine_render_scale_pc(void)
+{
+    eng_rscale_init();
+    const int req = __atomic_load_n(&s_rs_live_req, __ATOMIC_ACQUIRE);
+    return (s_rs_live ? (req >= 0 ? req : s_rs_live_k) : s_rs_k) * 1.25;
+}
 /* The scale (in 80ths) a display-size target made now gets. */
 static inline int eng_rs_k_now(void)
 {
     eng_rscale_init();
+    if (s_rs_live) return s_rs_live_k;
     if (s_rs_phase < 0) return s_rs_k;
     return (g_ab_phase & 1) == s_rs_phase ? s_rs_k : 80;
 }
@@ -675,7 +749,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
                 g.surfaces[i].fmt == want_fmt) {
 #if defined(__APPLE__)
                 /* RENDER_SCALE_PHASE: remade at the size of the current phase. */
-                if (s_rs_phase >= 0 && want_w == g.width && want_h == g.height &&
+                if ((s_rs_phase >= 0 || s_rs_live) && want_w == g.width && want_h == g.height &&
                     g.surfaces[i].aw != (g.width * (u32)eng_rs_k_now() + 40u) / 80u) {
                     slot = i;
                     break;
@@ -810,6 +884,49 @@ static u32 eng_current_surface(void)
 /* One depth target per guest zeta address. Sharing a single resource across a
  * title's shadow, scene and post passes cross-contaminates later depth tests;
  * upstream's ef3271b records that as "the black player-character mass". */
+#if defined(__APPLE__)
+/* RENDER_SCALE (NFS): two rules keep scaled depth reads in step with the
+ * corner the scaled pass really drew.
+ * 1. A depth target's scale is the scale of the last pass that WROTE it
+ *    (depth or stencil), not of the last pass that only had it bound.
+ *    RSCALE_ZFIX=0 restores the old rule (A/B test).
+ * 2. When a depth target is read as a colour texture, the region is clamped
+ *    to the target first and scaled after (eng_zdepth_snapshot and
+ *    eng_zdepth_color_copy). Undercover reads its 1280x720 scene depth
+ *    through a 2560-wide texture: scaling first gave 1920 -> clamped 1280,
+ *    so the copy kept 1280x540 where only 960x540 was drawn, and the right
+ *    quarter of the lighting read stale depth (a bright vertical band at
+ *    about 0.73 of the width at 75 %). RSCALE_CLAMPFIX=0 restores the old order.
+ * RSCALE_DEBUG=1 logs scale changes and copies. */
+static int eng_rscale_clampfix(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSCALE_CLAMPFIX"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static int eng_rscale_zfix(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("RSCALE_ZFIX"); v = (e && *e) ? *e != '0' : 1; }
+    return v;
+}
+static int eng_rscale_debug(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("RSCALE_DEBUG"); v = (e && *e) ? *e != '0' : 0; }
+    return v;
+}
+/* 1st, 2nd, 4th, 8th ... time a key is seen, up to 512 keys. */
+static int eng_rscale_log_due(u64 key)
+{
+    static u64 kk[512]; static u32 kn[512], used;
+    u32 s = 512u;
+    for (u32 k = 0; k < used; k++) if (kk[k] == key) { s = k; break; }
+    if (s == 512u) { if (used >= 512u) return 0; s = used++; kk[s] = key; kn[s] = 0; }
+    ++kn[s];
+    return (kn[s] & (kn[s] - 1u)) == 0 ? (int)kn[s] : 0;
+}
+#endif
 static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
 {
     /* The attachment must cover the whole canvas: an early pass declaring a
@@ -888,15 +1005,35 @@ static u32 eng_zdepth_snapshot(u32 slot, u32 w, u32 h)
     eng_zdepth* z = &g.zdepths[slot];
     if (!z->handle || !z->had_write) return 0;
 #if defined(__APPLE__)
-    if (z->rscaled && w && h) eng_rscale_region(&w, &h, z->rscaled);
+    const u32 in_w = w, in_h = h;
 #endif
     if (!w || w > z->w) w = z->w;
     if (!h || h > z->h) h = z->h;
+#if defined(__APPLE__)
+    /* Clamp to the target first, then scale. Undercover reads its 1280x720
+     * scene depth through a texture wider than the target: scaling first and
+     * clamping after kept 1280 texels where the pass drew only 960, so the
+     * right quarter of the lighting read stale depth (a bright band at 75%). */
+    if (z->rscaled && eng_rscale_clampfix()) eng_rscale_region(&w, &h, z->rscaled);
+    else if (z->rscaled && in_w && in_h) {
+        w = in_w; h = in_h; eng_rscale_region(&w, &h, z->rscaled);
+        if (w > z->w) w = z->w;
+        if (h > z->h) h = z->h;
+    }
+#endif
     if (z->snapshot_valid && z->snapshot && z->snap_w == w && z->snap_h == h)
         return z->snapshot;
     if (!g.be->depth_snapshot) return 0;
     const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, w, h);
     if (!tex) return 0;
+#if defined(__APPLE__)
+    if (eng_rscale_debug()) {
+        const int n = eng_rscale_log_due(0x5A00000000000000ull ^ ((u64)z->offset << 24) ^
+                                         ((u64)w << 12) ^ h ^ ((u64)z->rscaled << 56));
+        if (n) fprintf(stderr, "[rscale] f%u n=%d Z copy zeta=%08X %ux%u rscaled=%d in=%ux%u z=%ux%u\n",
+                       g.frames, n, z->offset, w, h, z->rscaled, in_w, in_h, z->w, z->h);
+    }
+#endif
     if (z->snapshot && g.be->texture_release) g.be->texture_release(g.be->user, z->snapshot);
     z->snapshot = tex;
     z->snap_w = w; z->snap_h = h;
@@ -914,13 +1051,33 @@ static u32 eng_zdepth_color_copy(u32 slot, u32 w, u32 h)
     eng_zdepth* z = &g.zdepths[slot];
     if (!z->handle || !(z->cleared || z->had_write) || !g.be->depth_color_copy) return 0;
 #if defined(__APPLE__)
-    if (z->rscaled && w && h) eng_rscale_region(&w, &h, z->rscaled);
+    const u32 in_w = w, in_h = h;
 #endif
     if (!w || w > z->w) w = z->w;
     if (!h || h > z->h) h = z->h;
+#if defined(__APPLE__)
+    /* Clamp to the target first, then scale. Undercover reads its 1280x720
+     * scene depth through a texture wider than the target: scaling first and
+     * clamping after kept 1280 texels where the pass drew only 960, so the
+     * right quarter of the lighting read stale depth (a bright band at 75%). */
+    if (z->rscaled && eng_rscale_clampfix()) eng_rscale_region(&w, &h, z->rscaled);
+    else if (z->rscaled && in_w && in_h) {
+        w = in_w; h = in_h; eng_rscale_region(&w, &h, z->rscaled);
+        if (w > z->w) w = z->w;
+        if (h > z->h) h = z->h;
+    }
+#endif
     if (z->ccopy_valid && z->ccopy && z->cc_w == w && z->cc_h == h) return z->ccopy;
     const u32 tex = g.be->depth_color_copy(g.be->user, z->handle, w, h);
     if (!tex) return 0;
+#if defined(__APPLE__)
+    if (eng_rscale_debug()) {
+        const int n = eng_rscale_log_due(0xCC00000000000000ull ^ ((u64)z->offset << 24) ^
+                                         ((u64)w << 12) ^ h ^ ((u64)z->rscaled << 56));
+        if (n) fprintf(stderr, "[rscale] f%u n=%d C copy zeta=%08X %ux%u rscaled=%d in=%ux%u z=%ux%u ps=%016llx\n",
+                       g.frames, n, z->offset, w, h, z->rscaled, in_w, in_h, z->w, z->h, (unsigned long long)g.ps_hash);
+    }
+#endif
     if (z->ccopy && g.be->texture_release) g.be->texture_release(g.be->user, z->ccopy);
     z->ccopy = tex;
     z->cc_w = w; z->cc_h = h;
@@ -4721,9 +4878,30 @@ static void sink_end(void* user, const rsx_dispatch* r)
      * MRT set), and so does its depth from here on. */
     const int rscaled = g.surfaces[target].aw != g.surfaces[target].w ||
                         g.surfaces[target].ah != g.surfaces[target].h;
-    if (zslot != ENG_INVALID)
-        g.zdepths[zslot].rscaled = rscaled ? (int)((g.surfaces[target].aw * 80u +
-                                   g.surfaces[target].w / 2u) / g.surfaces[target].w) : 0;
+    const int zrs = rscaled ? (int)((g.surfaces[target].aw * 80u +
+                    g.surfaces[target].w / 2u) / g.surfaces[target].w) : 0;
+    if (zslot != ENG_INVALID && g.zdepths[zslot].rscaled != zrs) {
+        const int zw = (rs.depth_test && rs.depth_write) ||
+                       (rs.stencil_enable && (rs.s_write_mask & 0xFFu));
+        if (eng_rscale_debug()) {
+            const u64 key = ((u64)g.zdepths[zslot].offset << 32) ^
+                            ((u64)g.surfaces[target].offset >> 4) ^
+                            ((u64)g.zdepths[zslot].rscaled << 8) ^ ((u64)zrs << 16) ^
+                            ((u64)zw << 24) ^ (g.ps_hash << 40);
+            const int n = eng_rscale_log_due(key);
+            if (n) fprintf(stderr, "[rscale] f%u n=%d zeta=%08X %d->%d %s tgt=%08X %ux%u (%ux%u) "
+                           "dt=%d dw=%d st=%d cmask=%08X ps=%016llx\n", g.frames, n,
+                           g.zdepths[zslot].offset, g.zdepths[zslot].rscaled, zrs,
+                           zw ? "write" : (eng_rscale_zfix() ? "kept" : "bound"),
+                           g.surfaces[target].offset, g.surfaces[target].w, g.surfaces[target].h,
+                           g.surfaces[target].aw, g.surfaces[target].ah, rs.depth_test,
+                           rs.depth_write, rs.stencil_enable, rs.color_mask,
+                           (unsigned long long)g.ps_hash);
+        }
+        /* The new rule takes the scale after the draw (below): the copies
+         * this draw reads hold the depth as the last writer left it. */
+        if (!eng_rscale_zfix()) g.zdepths[zslot].rscaled = zrs;
+    }
 #endif
 
     /* Textures before any pipeline or target binding: a cache refresh can
@@ -5031,6 +5209,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
     /* COLOR_MASK keeps one byte per channel (A R G B, high to low). */
     if (rs.color_mask & 0x01010101u)
         for (u32 i = 0; i < n_targets; i++) g.surfaces[targets[i]].cwritten = 1;
+#if defined(__APPLE__)
+    if (zslot != ENG_INVALID && eng_rscale_zfix() &&
+        ((rs.depth_test && rs.depth_write) || (rs.stencil_enable && (rs.s_write_mask & 0xFFu))))
+        g.zdepths[zslot].rscaled = zrs;
+#endif
     if (zslot != ENG_INVALID && rs.depth_test && rs.depth_write) {
         g.zdepths[zslot].had_write = 1;
         /* Any copy taken so far no longer holds this depth. */
@@ -5137,6 +5320,7 @@ static void eng_present(u32 buffer_id)
 #if defined(__APPLE__)
     eng_tcs_frame();
     eng_gcs_frame();
+    eng_rscale_take_request();
 #endif
     g.frames++;
     g.last_guest_draws = g.guest_draws;

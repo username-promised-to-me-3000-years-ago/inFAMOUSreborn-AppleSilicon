@@ -5,25 +5,25 @@
  * pauses while it is up (port_app_set_paused(2): the frame clock parks, GPU
  * memory is kept).
  *
- * Two groups:
- * - "Saves and resolution": what a restart applies. Resolution (the Settings
- *   app's RenderScale) takes effect at the next start. Save-state builds
- *   (PORT_SAVE_STATES, port_ss_available()) add "Save state" (saves to
- *   Documents/save.ss now; the game stays paused) and "Load state" (picks that
- *   save, or auto.ss, made when the app last went to the background,
- *   ios_shell.mm). A load only works at a fresh start.
- *   When Resolution differs from what the game runs with, or a save is picked,
- *   an orange "Restart now" button shows in the group's header. It leaves the
- *   load marker (port_ss_load_next) and closes the app. iOS does not let an
- *   app open itself again, so first it sets a notification for a moment
- *   later: one tap on it opens the game (and the load runs). Notifications are
- *   asked for the first time Restart now is used; without them the menu says
- *   to open the game from the Home Screen. MENU_NOTIFY=0 (tests) skips the
- *   notification.
- * - "Graphics": Shadows, Upscaling and Frame rate, which change at once.
- *   Frame rate: Unlocked, 40 or 30 fps. A cap paces the game and the
- *   display evenly (apple/gfx_settings.h, rsx_metal_backend.m); 40 fits a
- *   120 Hz screen (3 refreshes a frame), 30 any screen.
+ * Groups:
+ * - "Saves" (save-state builds only: PORT_SAVE_STATES, port_ss_available()):
+ *   "Save state" (saves to Documents/save.ss now; the game stays paused) and
+ *   "Load state" (picks that save, or auto.ss, made when the app last went to
+ *   the background, ios_shell.mm). A load only works at a fresh start: when a
+ *   save is picked, an orange "Restart now" button shows in the group's
+ *   header. It leaves the load marker (port_ss_load_next) and closes the app.
+ *   iOS does not let an app open itself again, so first it sets a
+ *   notification for a moment later: one tap on it opens the game (and the
+ *   load runs). Notifications are asked for the first time Restart now is
+ *   used; without them the menu says to open the game from the Home Screen.
+ *   MENU_NOTIFY=0 (tests) skips the notification.
+ * - "Graphics": Resolution, Shadows, Upscaling and Frame rate, which change
+ *   at once. Resolution: the game draws at 720p ... 360p and the present
+ *   upscales (NFS port #9, RENDER_SCALE_LIVE; with RENDER_SCALE_LIVE=0, a
+ *   test, it is saved for the next start only). Frame rate: Unlocked, 40 or
+ *   30 fps. A cap paces the game and the display evenly
+ *   (apple/gfx_settings.h, rsx_metal_backend.m); 40 fits a 120 Hz screen
+ *   (3 refreshes a frame), 30 any screen.
  * Both use the keys of the Settings app (apple/gfx_settings.h), so they always
  * agree. On a short, wide screen (iPhone in landscape) the groups sit side by
  * side.
@@ -46,6 +46,7 @@ extern "C" void port_app_set_paused(int paused);   /* main.cpp: 0 run, 1 backgro
 extern "C" void port_touch_pad_menu(int open);     /* touch_pad.mm */
 extern "C" void port_ios_gfx_apply_live(void);     /* ios_shell.mm */
 extern "C" int  rsx_engine_shadow_maps(void);
+extern "C" double rsx_engine_render_scale_pc(void);   /* rsx_draw_engine.c: percent of 720p now */
 extern "C" int  port_frame_cap_now(void);         /* ios_shell.mm: frame cap in fps, 0 = unlocked */
 extern "C" void port_game_menu_close(void);
 /* runtime/ppu/ppu_ss_probe.cpp (all Apple builds; 0 / no-ops without save states) */
@@ -64,6 +65,8 @@ static const MenuRow kRows[] = {
 enum { NROWS = sizeof kRows / sizeof kRows[0], ROW_SHADOWS = 0, ROW_RESOLUTION = 1, ROW_UPSCALING = 2, ROW_FRAMERATE = 3 };
 /* What the gamepad can point at, top to bottom. */
 enum { F_RESTART, F_SAVE, F_LOAD, F_RESOLUTION, F_SHADOWS, F_UPSCALING, F_FRAMERATE, F_RESUME, NFOCUS };
+/* Graphics rows, top to bottom. */
+static const int kGfxRows[] = { ROW_RESOLUTION, ROW_SHADOWS, ROW_UPSCALING, ROW_FRAMERATE };
 static int focus_row(int f)
 {
     return f == F_RESOLUTION ? ROW_RESOLUTION : f == F_SHADOWS ? ROW_SHADOWS : f == F_UPSCALING ? ROW_UPSCALING
@@ -109,7 +112,7 @@ static double running_value(int row)
     const char* e;
     switch (row) {
     case ROW_SHADOWS: { const int n = rsx_engine_shadow_maps(); return n < 0 ? 2 : n == 0 ? 0 : 1; }
-    case ROW_RESOLUTION: return (e = getenv("RENDER_SCALE")) && *e ? atof(e) : 100;
+    case ROW_RESOLUTION: return rsx_engine_render_scale_pc();
     case ROW_FRAMERATE: return port_frame_cap_now();
     default: return (e = getenv("METALFX")) && *e == '0' ? 0 : 1;
     }
@@ -203,13 +206,12 @@ static void menu_reopen_then_exit(NSString* body)
 @implementation PortGameMenu {
     UIView*             _panel;
     UILabel*            _title;
-    UIView*             _box[2];      /* 0 saves and resolution, 1 graphics */
+    UIView*             _box[2];      /* 0 saves (save-state builds), 1 graphics */
     UILabel*            _head[2];
     UIButton*           _restart;
     UILabel*            _label[NROWS];
     UISegmentedControl* _seg[NROWS];
     UIButton*           _resume;
-    double              _startScale;
     BOOL                _ss;          /* save-state build: Save / Load rows */
     UILabel*            _ssLabel[2];
     UIButton*           _saveBtn;
@@ -249,7 +251,6 @@ static UILabel* menu_label(const char* text)
     self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    _startScale = running_value(ROW_RESOLUTION);
     _ss = port_ss_available() != 0;
     _loadPick = -1;
 
@@ -282,6 +283,7 @@ static UILabel* menu_label(const char* text)
         [_panel addSubview:_head[g]];
     }
     _head[1].text = @"Graphics";
+    _box[0].hidden = _head[0].hidden = !_ss;
 
     for (int i = 0; i < NROWS; i++) {
         _label[i] = menu_label(kRows[i].title);
@@ -350,13 +352,13 @@ static UILabel* menu_label(const char* text)
 {
     [super layoutSubviews];
     const CGRect b = self.bounds;
-    const int n0 = _ss ? 3 : 1, n1 = 3;
+    const int n0 = _ss ? 2 : 0, n1 = 4;
     const CGFloat pad = 14, titleH = 30, headH = 36, inset = 12, gap = 12, resumeH = 46, lw = 110;
     const CGFloat boxFixed = headH + 8;   /* header + top / bottom margins */
     /* short, wide screen (iPhone in landscape): the groups side by side */
-    const BOOL wide = b.size.height < 560 && b.size.width >= 760;
+    const BOOL wide = _ss && b.size.height < 560 && b.size.width >= 760;
     const CGFloat W = fmin(wide ? 860 : 560, b.size.width - 40);
-    const CGFloat fixed = 2 * pad + titleH + 6 + gap + resumeH + (wide ? boxFixed : 2 * boxFixed + gap);
+    const CGFloat fixed = 2 * pad + titleH + 6 + gap + resumeH + (wide || !_ss ? boxFixed : 2 * boxFixed + gap);
     const int nrows = wide ? (n0 > n1 ? n0 : n1) : n0 + n1;
     /* rows shrink to fit a short screen */
     const CGFloat rowH = fmax(36, fmin(46, floor((b.size.height - 24 - fixed) / nrows)));
@@ -370,14 +372,17 @@ static UILabel* menu_label(const char* text)
         const CGFloat bw = floor((W - 2 * pad - gap) / 2), bh = boxFixed + nrows * rowH;
         r0 = CGRectMake(pad, top, bw, bh);
         r1 = CGRectMake(pad + bw + gap, top, W - 2 * pad - gap - bw, bh);
-    } else {
+    } else if (_ss) {
         r0 = CGRectMake(pad, top, W - 2 * pad, boxFixed + n0 * rowH);
         r1 = CGRectMake(pad, CGRectGetMaxY(r0) + gap, W - 2 * pad, boxFixed + n1 * rowH);
+    } else {   /* Graphics only */
+        r0 = CGRectZero;
+        r1 = CGRectMake(pad, top, W - 2 * pad, boxFixed + n1 * rowH);
     }
     _box[0].frame = r0;
     _box[1].frame = r1;
 
-    /* group 0: header with Restart now, then Save, Load, Resolution */
+    /* group 0: header with Restart now, then Save, Load */
     const CGFloat x0 = r0.origin.x + inset, w0 = r0.size.width - 2 * inset;
     const CGFloat pillW = fmin(160, floor(w0 * 0.42));
     _restart.frame = CGRectMake(x0 + w0 - pillW, r0.origin.y + 6, pillW, headH - 6);
@@ -393,32 +398,24 @@ static UILabel* menu_label(const char* text)
         _loadBtn[1].frame = CGRectMake(x + half + g, y + 6, w - half - g, rowH - 12);
         y += rowH;
     }
-    [self placeRow:ROW_RESOLUTION x:x0 y:y w:w0 h:rowH lw:lw];
 
-    /* group 1: Shadows, Upscaling, Frame rate */
+    /* group 1: Resolution, Shadows, Upscaling, Frame rate */
     const CGFloat x1 = r1.origin.x + inset, w1 = r1.size.width - 2 * inset;
     _head[1].frame = CGRectMake(x1, r1.origin.y + 2, w1, headH);
     y = r1.origin.y + headH + 2;
-    [self placeRow:ROW_SHADOWS x:x1 y:y w:w1 h:rowH lw:lw];
-    [self placeRow:ROW_UPSCALING x:x1 y:y + rowH w:w1 h:rowH lw:lw];
-    [self placeRow:ROW_FRAMERATE x:x1 y:y + 2 * rowH w:w1 h:rowH lw:lw];
+    for (int k = 0; k < n1; k++)
+        [self placeRow:kGfxRows[k] x:x1 y:y + k * rowH w:w1 h:rowH lw:lw];
 
     _resume.frame = CGRectMake(pad, H - pad - resumeH, W - 2 * pad, resumeH);
 }
 
-- (double)wantScale { return kRows[ROW_RESOLUTION].values[_seg[ROW_RESOLUTION].selectedSegmentIndex]; }
-- (BOOL)resChanged { return fabs([self wantScale] - _startScale) >= 0.01; }
-- (BOOL)pending { return _loadPick >= 0 || [self resChanged]; }
+- (BOOL)pending { return _ss && _loadPick >= 0; }
 
 /* What Restart now will do, for group 0's header. */
 - (NSString*)restartText
 {
-    NSString* res = [NSString stringWithUTF8String:kRows[ROW_RESOLUTION].names[_seg[ROW_RESOLUTION].selectedSegmentIndex]];
     NSDate* d = _loadPick >= 0 ? slot_date(_loadPick) : nil;
-    NSString* save = d ? [NSString stringWithFormat:@"%s %@", kSlotName[_loadPick], short_time(d)] : nil;
-    if (save && [self resChanged]) return [NSString stringWithFormat:@"Restart to load %@ at %@", save, res];
-    if (save) return [NSString stringWithFormat:@"Restart to load %@", save];
-    return [NSString stringWithFormat:@"Restart to switch to %@", res];
+    return d ? [NSString stringWithFormat:@"Restart to load %s %@", kSlotName[_loadPick], short_time(d)] : @"Saves";
 }
 
 - (BOOL)usable:(int)f
@@ -479,7 +476,7 @@ static UILabel* menu_label(const char* text)
         _head[0].text = [self restartText];
         _head[0].textColor = UIColor.systemOrangeColor;
     } else {
-        _head[0].text = _ss ? @"Saves and resolution" : @"Needs a restart";
+        _head[0].text = @"Saves";
         _head[0].textColor = [UIColor colorWithWhite:1 alpha:0.6];
     }
     if (pending && !_wasPending) {   /* draw the eye when it shows up */
@@ -616,13 +613,12 @@ static UILabel* menu_label(const char* text)
         [self setHeadMessage:@"Load failed. Try again."];
         return;
     }
-    [NSUserDefaults.standardUserDefaults synchronize];   /* the app ends with _exit: write Resolution now */
+    [NSUserDefaults.standardUserDefaults synchronize];   /* the app ends with _exit: write the settings now */
     _restarting = YES;
     fprintf(stderr, "[ios] menu: restart now (load %s, render scale %.1f)\n",
-            _loadPick >= 0 ? kSlotFile[_loadPick] : "none", [self wantScale]);
+            kSlotFile[_loadPick], rsx_engine_render_scale_pc());
     [self refresh];
-    menu_reopen_then_exit(_loadPick >= 0 ? @"It goes on from your save."
-        : [NSString stringWithFormat:@"It starts at %s.", kRows[ROW_RESOLUTION].names[_seg[ROW_RESOLUTION].selectedSegmentIndex]]);
+    menu_reopen_then_exit(@"It goes on from your save.");
 }
 @end
 

@@ -16,6 +16,7 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+#include <math.h>
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
@@ -44,6 +45,7 @@ static bool in_app_bundle(void)
 extern "C" void port_mac_app_init(void)
 {
     @autoreleasepool {
+        port_gfx_live_env();   /* Resolution changes in game, terminal runs too */
         if (!in_app_bundle()) return;
         NSString* d = data_dir();
         chdir(d.fileSystemRepresentation);
@@ -326,9 +328,11 @@ static NSTextField* label(NSString* s, CGFloat size, NSFontWeight w, NSColor* c)
 
 @end
 
-/* Graphics menu: Shadows On / Near Only / Off and Frame rate Unlocked /
- * 40 / 30 fps, applied at once. Saved for
- * the next start only in the app bundle (a terminal run keeps its own env). */
+/* Graphics menu: Resolution 720p ... 360p, Shadows On / Near Only / Off and
+ * Frame rate Unlocked / 40 / 30 fps, applied at once. Saved for the next
+ * start only in the app bundle (a terminal run keeps its own env). Resolution
+ * is greyed out when it cannot change in game (RENDER_SCALE_LIVE=0 or
+ * RENDER_SCALE_PHASE). Tags: percent x 10. */
 @interface PortGfxMenu : NSObject <NSMenuItemValidation>
 @end
 @implementation PortGfxMenu
@@ -340,8 +344,17 @@ static NSTextField* label(NSString* s, CGFloat size, NSFontWeight w, NSColor* c)
 {
     port_gfx_set_frame_rate((long)item.tag, in_app_bundle());
 }
+- (void)setResolution:(NSMenuItem*)item
+{
+    port_gfx_set_render_scale((double)item.tag / 10.0, in_app_bundle());
+}
 - (BOOL)validateMenuItem:(NSMenuItem*)item
 {
+    if (item.action == @selector(setResolution:)) {
+        item.state = fabs((double)item.tag / 10.0 - rsx_engine_render_scale_pc()) < 0.7
+                   ? NSControlStateValueOn : NSControlStateValueOff;
+        return rsx_engine_render_scale_live() != 0;
+    }
     if (item.action == @selector(setShadows:))
         item.state = item.tag == port_gfx_shadows_now() ? NSControlStateValueOn : NSControlStateValueOff;
     else if (item.action == @selector(setFrameRate:))
@@ -378,6 +391,16 @@ static void build_menu(void)
     NSMenuItem* gfxItem = [NSMenuItem new];
     [bar insertItem:gfxItem atIndex:1];
     NSMenu* gm = [[NSMenu alloc] initWithTitle:@"Graphics"];
+    [gm addItemWithTitle:@"Resolution" action:nil keyEquivalent:@""].enabled = NO;
+    const struct { NSString* title; long tenths; } scales[] = {
+        { @"720p", 1000 }, { @"630p", 875 }, { @"540p", 750 }, { @"450p", 625 }, { @"360p", 500 } };
+    for (const auto& o : scales) {
+        NSMenuItem* it = [gm addItemWithTitle:o.title action:@selector(setResolution:) keyEquivalent:@""];
+        it.target = gfx;
+        it.tag = o.tenths;
+        it.indentationLevel = 1;
+    }
+    [gm addItem:NSMenuItem.separatorItem];
     [gm addItemWithTitle:@"Shadows" action:nil keyEquivalent:@""].enabled = NO;
     const struct { NSString* title; long value; } shadows[] = {
         { @"On", PORT_GFX_SHADOWS_ON }, { @"Near Only", PORT_GFX_SHADOWS_NEAR }, { @"Off", PORT_GFX_SHADOWS_OFF } };

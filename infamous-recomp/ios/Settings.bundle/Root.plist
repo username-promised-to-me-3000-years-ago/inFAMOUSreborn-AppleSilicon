@@ -11,7 +11,7 @@
 			<key>Title</key>
 			<string>Graphics</string>
 			<key>FooterText</key>
-			<string>Shadows take a lot of work every frame. Near only or Off gives a higher frame rate. A frame rate cap gives even frames and less heat: 40 fps suits 120 Hz screens, 30 fps any screen. Upscaling, Shadows and Frame rate change when you go back to the game. Resolution changes the next time the game starts.</string>
+			<string>Shadows take a lot of work every frame. Near only or Off gives a higher frame rate. A frame rate cap gives even frames and less heat: 40 fps suits 120 Hz screens, 30 fps any screen. All four change when you go back to the game. A lower resolution runs faster and looks softer.</string>
 		</dict>
 		<dict>
 			<key>Type</key>

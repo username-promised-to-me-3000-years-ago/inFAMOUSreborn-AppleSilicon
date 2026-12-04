@@ -4620,8 +4620,8 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
     id<MTLSamplerState> samp = s_eng_point_sampler;
     /* RENDER_SCALE: a game image below 720p is upscaled like a letterboxed
      * one even when the shapes match (a 16:9 window). */
-    extern int rsx_engine_render_scaled(void);
-    if (letterbox || rsx_engine_render_scaled()) {
+    extern int rsx_engine_render_scaled_now(void);
+    if (letterbox || rsx_engine_render_scaled_now()) {
 #if PS3RECOMP_HAVE_METALFX
         if (vp.width > sw && vp.height > sh && eng_metalfx_on() && eng_metalfx_phase_ok()) {
             id<MTLTexture> up = eng_metalfx_upscale(cb, src, (NSUInteger)vp.width, (NSUInteger)vp.height);

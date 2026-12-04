@@ -167,6 +167,50 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-04 — Apple TV: Simulator boots to the title screen
+
+Source: handoff `TVOS-PLAN.md`. Commit 0906dc2.
+
+- `tools/ios_configure.sh appletvsimulator|appletvos` → `build-tvos-sim` / `build-tvos`.
+  Deployment target **tvOS 27.1** (first with MetalFX). Never lower it.
+- Same app as iOS (`PORT_APPLE_MOBILE`), minus the touch pad, the Files import and
+  the Settings page (`ios/tv_stubs.mm`, `ios/TV.plist.in`).
+- tvOS-only compile fixes: no `sbrk`, no "important usage" capacity key, no alert
+  notifications.
+- **Simulator run** (Apple TV 4K 4th gen, tvOS 27.2, udid 6AD40DA3-…):
+  - A tvOS Simulator app cannot read host paths. The game goes in the app's
+    Documents/BCES00220 as an APFS clone: `cp -cR` (no extra disk space).
+  - A launch with `--stdout`/`--stderr` files dies at start. Use the console.
+  - `SIM_CONSOLE=1 SIM_GAME_IN_APP=1 SIM_DEV=<udid> SIM_APP=<tvOS .app> tools/ios_sim_run.sh <secs> <tag>`.
+  - Result: boots, plays the intro, title screen draws right at 200 s, audio clean.
+- Not tested yet: device build (`appletvos`), gameplay in the sim, memory (iPad),
+  speed (iPhone).
+
+---
+
+## 2026-12-03 (late) — NFS fixes, first pass
+
+Source: handoff `NFS-PORT-LIST.md` (fixes from the NFS port), top first.
+Each one tested before it is kept.
+
+| # | Fix | Result |
+|---|---|---|
+| 1 | SPU idle detector | Probe `SPU_DEC_WAIT_STATS=<secs>` added (Apple). iPad: one wait site, ~75k waits/s, 6.7% of one core. Small; not ported further. |
+| 2 | Texture/geometry compute threads off on iOS | **Rejected.** iPad ABBA, flips/s 150-250 s: on 45.4 / 43.3, off 41.9 / 41.8 (on is ~6% faster). iPhone not tested. |
+| 3 | Skip textures the shader never samples | Kept (Apple). `TEX_FILTER=0` off, `TEX_FILTER_PHASE=0\|1` A/B. Mac in-run A/B +2.25 +- 1.99 fps (noisy). Frames look the same. iPad +0.13 +- 0.31 (no change). Committed. |
+| 4 | Frame thread QoS + Mac LatencyCritical | iOS already had it. Mac: `NSActivityLatencyCritical` held for the run (`MAC_LATENCY=0` off). |
+| 5 | SPURS task claim race | Skipped: the game never starts a taskset (0 `[taskset] start task` lines). |
+| 6 | Acquire fence after GETLLAR (arm64) | `SPU_LLAR_ACQ=0` off, `SPU_LLAR_ACQ_PHASE=0\|1` A/B. iPad -0.02 +- 0.09 fps (free). Kept for correctness (ARM is weakly ordered). Committed. |
+| 7 | Even frame pacing + Frame rate setting | Apple. With a cap, every present asks for the same spacing (`presentDrawable:atTime:`), placed mid-way between two refreshes. Setting "Frame rate" (Unlocked / 40 / 30 fps) in the iOS menu, the Settings page and the Mac Graphics menu; live. `PRESENT_PACE=0` off, `PRESENT_LEAD_MS` (20), `PRESENT_PACE_LOG=1` (frames held 1/2/3/4/5+ refreshes). iPhone Info.plist: `CADisableMinimumFrameDurationOnPhone` (120 Hz allowed, so 40 fps is even). Mac (50 Hz screen): 25 fps = every frame 2 refreshes; 30 fps = 2,2,1 mix at exactly 30/s. |
+| 8 | Audio read index follows notify events | **Skipped.** inFAMOUS never registers an audio notify queue (no `cellAudioCreateNotifyEventQueue` / `SetNotifyEventQueue`); it polls the read index of its two ports (8 ch x 8 and 8 ch x 16 blocks). Nothing to follow. Tried code kept outside git: `$WORK_DIR/nfs8-audio-sync-index.diff`. Tool for audio A/B: `$WORK_DIR/tools/audiophase.py <run>` (holes per `PS3_AB` phase). Mac noise check: two equal phases differed by +9 +- 6 holes per 5 s, so Mac audio A/B needs many phases. |
+| 9 | Resolution: depth fixes + live change | Apple. **Depth:** a depth target's scale comes from the last pass that *wrote* it, not the last bind (`RSCALE_ZFIX=0` = old); depth copies clamp to the target before scaling (`RSCALE_CLAMPFIX=0` = old); `RSCALE_DEBUG=1` logs `[rscale]`. inFAMOUS at 75%: gameplay looks the same with both rules (its scene depth 01010000 is also written by a 256x256 pass, so a bind-only rule can flip it, but no visible band either way). **Live:** "Resolution" now changes at once in the iOS/tvOS menu, the Settings page and a new Mac Graphics menu section (720p/630p/540p/450p/360p). `RENDER_SCALE_LIVE=1` (set by the apps unless `RENDER_SCALE_PHASE` is set; `=0` = read at start): the request is taken at the next present and 1280x720 targets are remade at the new size when next bound. At 100% the present path is unchanged. Test: `RENDER_SCALE_SCRIPT="<secs>:<percent>,..."`. Apple TV Simulator: menu script 75 -> 50 -> 100% on the title screen, each frame whole, no crash. Mac (`RENDER_SCALE_SCRIPT=100:75,140:50,180:100,215:62.5,245:87.5`, 280 s): all five changes taken at the next present, gameplay shots whole at every scale, no crash, audio clean. tvOS device build compiles. |
+| 10 | Surface table | Logs only (Apple): "colour/depth targets in use: N of 64" at 32/48/56, "table full" once. |
+| 11 | Freeze tools | `METAL_GPU_ERRORS` (default on): logs failed command buffers. `FREEZE_DUMP_FILE=<path>` (needs `FREEZE_DUMP=1`; the launch env has it off): write `dump` to get every thread plus its guest call chain, `rd <hexEA> [n]` to read guest words. Checked on the Mac. GCM stall backtrace: not ported yet. |
+| 12 | Small HLE bugs | Skipped: the game opens one dialog (autosave notice, OK button), which works; the other two functions are not imported. |
+| 13 | Fast SPU thread-locals | Apple. The hot SPU `__thread` values in one block reached through a TSD slot (`spu_hot()`), not `_tlv_get_addr`. `SPU_FAST_TLS=0` off, `SPU_FAST_TLS_PHASE=0\|1` A/B. Mac profile: `_tlv_get_addr` 6.35% -> 2.41% of all samples. Mac A/B too noisy. iPad A/B pending. |
+
+---
+
 ## 2026-12-03 — New Mac: signing fixed, two RSX thread trims
 
 - Work moved to this Mac (M1 Max, 10 cores, 32 GB). Repo:
