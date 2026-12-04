@@ -108,7 +108,7 @@ static int ss_env_set(const char* n) { const char* e = getenv(n); return e && *e
  * marker file in Documents (port_ss_load_next) and the app closes; the next start reads
  * the marker once (it is deleted first: a load that crashes does not come back) and loads
  * that save as if SS_LOAD named it. Other builds: no change. */
-#if defined(PORT_SAVE_STATES) && TARGET_OS_IOS
+#if defined(PORT_SAVE_STATES) && (TARGET_OS_IOS || TARGET_OS_TV)   /* tvOS: same menu saves */
 #define SS_MENU_BUILD 1
 #else
 #define SS_MENU_BUILD 0

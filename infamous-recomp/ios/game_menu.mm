@@ -157,6 +157,9 @@ static void menu_exit_with_hint(void)
  * app has closed brings it back with one tap. Any thread. */
 static void menu_notify_and_exit(NSString* body)
 {
+#if TARGET_OS_TV
+    (void)body; menu_exit_with_hint();   /* tvOS has no alert notifications */
+#else
     UNMutableNotificationContent* n = [[UNMutableNotificationContent alloc] init];
     n.title = @"Tap to open inFamous again";
     n.body = body;
@@ -168,12 +171,13 @@ static void menu_notify_and_exit(NSString* body)
         if (!err) menu_exit_now();
         dispatch_async(dispatch_get_main_queue(), ^{ menu_exit_with_hint(); });
     }];
+#endif
 }
 /* Asks for notifications the first time. Main thread. */
 static void menu_reopen_then_exit(NSString* body)
 {
     const char* e = getenv("MENU_NOTIFY");
-    if (e && *e == '0') { menu_exit_with_hint(); return; }
+    if ((e && *e == '0') || TARGET_OS_TV) { menu_exit_with_hint(); return; }   /* tvOS: no alert notifications */
     UNUserNotificationCenter* c = UNUserNotificationCenter.currentNotificationCenter;
     [c getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings* s) {
         const UNAuthorizationStatus st = s.authorizationStatus;
@@ -677,7 +681,9 @@ extern "C" void port_game_menu_attach(void* uiwindow)
     s_win = (__bridge UIWindow*)uiwindow;
     UNUserNotificationCenter* c = UNUserNotificationCenter.currentNotificationCenter;
     [c removePendingNotificationRequestsWithIdentifiers:@[ kReopenNote ]];
+#if !TARGET_OS_TV
     [c removeDeliveredNotificationsWithIdentifiers:@[ kReopenNote ]];
+#endif
 }
 
 /* Main thread, from the SDL event watch. Returns 1 when the menu used the event. */

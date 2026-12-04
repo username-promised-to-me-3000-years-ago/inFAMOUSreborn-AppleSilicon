@@ -44,6 +44,9 @@
 #include <sys/mman.h>   /* the guest-pointer trap reserves the low 4 GB */
 #include <signal.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #endif
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
 extern "C" uint32_t ppu_active_lr(void);
@@ -205,7 +208,11 @@ extern "C" void ps3_install_guest_ptr_trap(void)
     /* Leave the chunk holding the program break alone. Reserving the space just
      * above it would stop brk from ever growing and silently push every small
      * allocation onto mmap -- a steep price for a diagnostic. */
+#if defined(__APPLE__) && TARGET_OS_TV
+    uintptr_t brk_now = 0;   /* tvOS has no sbrk (malloc never uses brk on Apple) */
+#else
     uintptr_t brk_now = (uintptr_t)sbrk(0);
+#endif
 
     size_t got = 0;
     for (uintptr_t a = 0x10000u; a < 0x100000000ull; a += 0x10000000ull) {

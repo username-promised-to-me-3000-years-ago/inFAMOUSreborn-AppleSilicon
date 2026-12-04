@@ -177,7 +177,11 @@ static void log_geometry(const char* why)
     const CGRect   wf  = s_uiwin.frame;
     const CGRect   vb  = v ? v.bounds : CGRectZero;
     const CGSize   ds  = s_layer ? s_layer.drawableSize : CGSizeZero;
+#if TARGET_OS_TV
+    const long     io  = -1;   /* a TV has no orientation */
+#else
     const long     io  = sc ? (long)sc.effectiveGeometry.interfaceOrientation : -1;
+#endif
     fprintf(stderr, "[ios-geo] %s: screen %.0fx%.0f, scene %.0fx%.0f (orientation %ld), window %.0fx%.0f, "
                     "view %.0fx%.0f, drawable %.0fx%.0f, scale %.2f native %.2f\n",
             why, sb.size.width, sb.size.height, scb.size.width, scb.size.height, io,

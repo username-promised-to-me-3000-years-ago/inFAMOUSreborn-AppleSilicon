@@ -130,7 +130,12 @@ endif()
 # no LSE atomics, every atomic is an LL/SC loop), while the macOS build gets apple-m1. apple-a14 is the same
 # core generation as M1, so iOS code generation matches the tested Mac build. Needs an A14 / M1 or newer device
 # (personal sideload: iPad Pro M4, iPhone 16 Pro). Empty = clang default.
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+# Apple TV (tvOS, -DCMAKE_SYSTEM_NAME=tvOS) builds the same mobile app as iOS: PORT_APPLE_MOBILE.
+set(PORT_APPLE_MOBILE OFF)
+if(CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS)$")
+    set(PORT_APPLE_MOBILE ON)
+endif()
+if(PORT_APPLE_MOBILE)
     set(PORT_IOS_CPU "apple-a14" CACHE STRING "iOS -mcpu (empty = clang default for the deployment target)")
     if(PORT_IOS_CPU)
         add_compile_options("-mcpu=${PORT_IOS_CPU}")
@@ -729,7 +734,7 @@ endif()
 # one from this binary) and shows the first-run import window when no game
 # path is given and none is found. Runs with a game path are unchanged.
 # mac/mac_kbm.mm adds keyboard + mouse controls (cellPad.c pad_host_kbm.h).
-if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(APPLE AND NOT PORT_APPLE_MOBILE)
     enable_language(OBJCXX)
     target_sources(${PROJECT_NAME} PRIVATE mac/mac_app.mm mac/mac_kbm.mm)
     set_property(SOURCE mac/mac_app.mm mac/mac_kbm.mm APPEND PROPERTY COMPILE_OPTIONS -fobjc-arc)
@@ -746,7 +751,9 @@ endif()
 # copied into the app's Documents (or, in the Simulator, passed as a host
 # path), never into the bundle. ios/ios_shell.mm owns the main thread and
 # runs main.cpp's entry (port_game_main under PORT_IOS) on a thread of its own.
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+# Apple TV (tvOS 27.1+, for MetalFX): the same app without the touch pad, the
+# Files import and the Settings page (tvOS has none of them); ios/TV.plist.in.
+if(PORT_APPLE_MOBILE)
     enable_language(OBJCXX)
     set(PORT_BUNDLE_ID "local.subs.infamous" CACHE STRING "iOS bundle identifier (personal sideload)")
     set(PORT_TEAM_ID "" CACHE STRING "Apple development team for device builds (empty = Simulator, ad-hoc signed)")
@@ -768,13 +775,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         message(FATAL_ERROR "ios/gen_launch_env.py failed on ${_port_toml}")
     endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_port_toml}")
-    configure_file(ios/Info.plist.in "${CMAKE_CURRENT_BINARY_DIR}/Info.plist" @ONLY)
-
-    target_sources(${PROJECT_NAME} PRIVATE ios/ios_shell.mm ios/touch_pad.mm ios/ios_import.mm ios/game_menu.mm "${_port_launch_env}")
-    # The inFamous page in the Settings app: Graphics choices (apple/gfx_settings.h).
-    target_sources(${PROJECT_NAME} PRIVATE ios/Settings.bundle/Root.plist)
-    set_source_files_properties(ios/Settings.bundle/Root.plist PROPERTIES MACOSX_PACKAGE_LOCATION "Settings.bundle")
-    set_property(SOURCE ios/ios_shell.mm ios/touch_pad.mm ios/ios_import.mm ios/game_menu.mm APPEND PROPERTY COMPILE_OPTIONS -fobjc-arc)
+    if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+        configure_file(ios/TV.plist.in "${CMAKE_CURRENT_BINARY_DIR}/Info.plist" @ONLY)
+        set(_port_mobile_src ios/ios_shell.mm ios/game_menu.mm ios/tv_stubs.mm)
+    else()
+        configure_file(ios/Info.plist.in "${CMAKE_CURRENT_BINARY_DIR}/Info.plist" @ONLY)
+        set(_port_mobile_src ios/ios_shell.mm ios/touch_pad.mm ios/ios_import.mm ios/game_menu.mm)
+        # The inFamous page in the Settings app: Graphics choices (apple/gfx_settings.h).
+        target_sources(${PROJECT_NAME} PRIVATE ios/Settings.bundle/Root.plist)
+        set_source_files_properties(ios/Settings.bundle/Root.plist PROPERTIES MACOSX_PACKAGE_LOCATION "Settings.bundle")
+    endif()
+    target_sources(${PROJECT_NAME} PRIVATE ${_port_mobile_src} "${_port_launch_env}")
+    set_property(SOURCE ${_port_mobile_src} APPEND PROPERTY COMPILE_OPTIONS -fobjc-arc)
     target_link_libraries(${PROJECT_NAME} PRIVATE "-framework UniformTypeIdentifiers" "-framework UserNotifications")
     # Only main.cpp changes under PORT_IOS: a target-wide define would also
     # change the compile command of every lifted TU.
@@ -790,10 +802,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/Info.plist"
         RESOURCE "${_port_launch_env}"
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${PORT_BUNDLE_ID}"
-        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
-        XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "16.0"
         XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT "dwarf"
         XCODE_ATTRIBUTE_ENABLE_USER_SCRIPT_SANDBOXING "NO")
+    if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+        # 27.1: the first tvOS with MetalFX. Never lower it (user's rule).
+        set_target_properties(${PROJECT_NAME} PROPERTIES
+            XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "3"
+            XCODE_ATTRIBUTE_TVOS_DEPLOYMENT_TARGET "27.1")
+    else()
+        set_target_properties(${PROJECT_NAME} PROPERTIES
+            XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
+            XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "16.0")
+    endif()
     if(PORT_IOS_ENTITLEMENTS)
         set_target_properties(${PROJECT_NAME} PROPERTIES
             XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "${CMAKE_CURRENT_SOURCE_DIR}/ios/infamous.entitlements")
@@ -808,7 +828,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
             XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Manual"
             XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "-")
     endif()
-    message(STATUS "iOS app:          ${PORT_BUNDLE_ID} (team: '${PORT_TEAM_ID}', entitlements: ${PORT_IOS_ENTITLEMENTS})")
+    message(STATUS "${CMAKE_SYSTEM_NAME} app:          ${PORT_BUNDLE_ID} (team: '${PORT_TEAM_ID}', entitlements: ${PORT_IOS_ENTITLEMENTS})")
 endif()
 
 # Windows system import libraries. dbghelp symbolizes crash-handler addresses

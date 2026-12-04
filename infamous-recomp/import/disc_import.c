@@ -175,6 +175,7 @@ static uint64_t free_bytes(const char* dir)
     uint64_t have = UINT64_MAX;
     struct statfs st;
     if (statfs(dir, &st) == 0) have = (uint64_t)st.f_bavail * st.f_bsize;
+#if !TARGET_OS_TV   /* tvOS has no "important usage" capacity key */
     CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8*)dir, (CFIndex)strlen(dir), true);
     if (u) {
         CFTypeRef n = NULL;
@@ -187,6 +188,7 @@ static uint64_t free_bytes(const char* dir)
         }
         CFRelease(u);
     }
+#endif
     return have;
 }
 

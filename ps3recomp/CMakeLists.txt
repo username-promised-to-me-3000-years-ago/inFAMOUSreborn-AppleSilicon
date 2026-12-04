@@ -25,7 +25,7 @@ option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
 # SDL2 for pads and audio, UIKit replaces AppKit, and the command-line
 # harnesses below are skipped (an iOS binary must be an app bundle).
 set(PS3RECOMP_IOS OFF)
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS)$")   # tvOS (Apple TV) runs the same UIKit/SDL3 setup
     set(PS3RECOMP_IOS ON)
 endif()
 # macOS (Apple port): use static SDL3 for pads and audio instead of SDL2.
