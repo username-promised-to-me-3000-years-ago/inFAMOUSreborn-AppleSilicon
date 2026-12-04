@@ -140,8 +140,16 @@ void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc
     }
 }
 
+#if defined(SPU_T2_ON)   /* TLV round 2: in this thread's spu_tlv2 (spu_context.h); one TSD read, no _tlv_get_addr */
+#  define s_spu_halt_env      (SPU_T2->halt_env)
+#  define s_spu_halt_armed    (SPU_T2->halt_armed)
+#  define s_spu_halt_fastmode (SPU_T2->halt_fast)
+#  define s_spu_halt_bjb      (*(spu_fjbuf*)SPU_T2->halt_bjb)
+_Static_assert(sizeof(spu_fjbuf) == sizeof(((spu_tlv2*)0)->halt_bjb), "spu_tlv2 halt_bjb size");
+#else
 static SPU_TLS jmp_buf s_spu_halt_env;
 static SPU_TLS int     s_spu_halt_armed = 0;
+#endif
 
 /* v156/v157 SPU_FAST_HALT (default 1; 0 = CRT setjmp/longjmp): the halt landing pad used the CRT
  * setjmp/longjmp. Under clang-cl (MSVC x64 ABI) that longjmp is a "safe" one: RtlUnwindEx walks every host
@@ -156,10 +164,12 @@ static SPU_TLS int     s_spu_halt_armed = 0;
  * user-mode CET shadow stack. Mode is per armed frame (nest-safe). spu_drain.c's irq frames use the same pair
  * (SPU_FAST_IRQJMP). */
 #define SPU_HAVE_FAST_HALT SPU_HAVE_FASTJMP
+#if !defined(SPU_T2_ON)
 #if SPU_HAVE_FAST_HALT
 static SPU_TLS spu_fjbuf s_spu_halt_bjb;       /* fast-pad buffer of the armed frame (fast mode) */
 #endif
 static SPU_TLS int     s_spu_halt_fastmode = 0; /* the armed frame used the fast pad */
+#endif
 static int s_spu_fast_halt = -1;               /* -1 = not initialised, 0 off, 1 on */
 static int s_spu_fastjmp_ok = -1;              /* the non-unwinding pair may be used in this process */
 int spu_fastjmp_ok(void)
@@ -691,7 +701,7 @@ static DepJob s_dep_job[DEP_JOB_N];
 static SPU_THREAD_LOCAL uint32_t t_dep_cur_job;
 /* v132 ABX 0x10: set at every policy-module entry (spurs_policy.c) -> the GETLLAR identical-poll backoff below starts
  * from zero for the new run instead of carrying a 2000/50000-poll streak from earlier idle runs of this thread. */
-SPU_THREAD_LOCAL int g_spu_bo_reset;
+SPU_T2_DECL(SPU_THREAD_LOCAL int g_spu_bo_reset;)
 extern volatile int g_abx;   /* v132 factorial A/B bits (ppu_loader.cpp) */
 static volatile long long g_dep_jobseq;
 /* ARM (NFS port #6, NFS_LLAR_ACQ): an acquire fence right after GETLLAR has
@@ -1145,12 +1155,20 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
           if (s_bo < 0) { const char* e = getenv("SPU_SPIN_BACKOFF"); s_bo = (e && *e == '0') ? 0 : 1; }
           extern volatile int g_ab_mask;   /* v66 PS3_AB: bit1 flips the backoff */
           if (s_bo ^ ((g_ab_mask >> 5) & 1)) {   /* v67: bit5 (unused in the v67 cycle) */
+#if defined(SPU_T2_ON)   /* TLV round 2: spu_tlv2 (spu_context.h) */
+              spu_tlv2* const t2_ = SPU_T2;
+#  define t_bea   (t2_->bo_ea)
+#  define t_bsame (t2_->bo_same)
+#  define t_bline (t2_->bo_line)
+              _Static_assert(sizeof(t2_->bo_line) == MFC_ATOMIC_LINE, "spu_tlv2 bo_line size");
+#else
               static SPU_THREAD_LOCAL uint32_t t_bea; static SPU_THREAD_LOCAL uint32_t t_bsame;
               static SPU_THREAD_LOCAL uint8_t t_bline[MFC_ATOMIC_LINE];
+#endif
               if (g_spu_bo_reset) { g_spu_bo_reset = 0; t_bsame = 0; }   /* v132 */
               if (ea == t_bea && memcmp(t_bline, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
                   if (t_bsame < 0xFFFFFFF0u) t_bsame++;
-                  { extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls; g_spu_spin_polls++; }
+                  { SPU_T2_DECL(extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls;) g_spu_spin_polls++; }
                   /* v110 SPU_TASK_FASTWAKE (default 1; 0 = old): on the async SPU task thread (the FIOS
                    * streaming task) skip the SwitchToThread phase and go to the notify-woken CV wait after
                    * 256 identical polls. play109 profile, loading: that thread spent ~61% in ntdll
@@ -1160,6 +1178,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                   static int s_fw = -1;
                   if (s_fw < 0) { const char* e3 = getenv("SPU_TASK_FASTWAKE"); s_fw = (e3 && *e3 == '0') ? 0 : 1;
                                   fprintf(stderr, "[SPU] v110 task fast wake: %s (SPU_TASK_FASTWAKE)\n", s_fw ? "ON" : "off"); }
+#if !defined(SPU_T2_ON)
                   extern
 #if defined(_MSC_VER)
                   __declspec(thread)
@@ -1167,6 +1186,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                   __thread
 #endif
                   int g_spu_async_task_tls;
+#endif
                   uint32_t cv_at = (s_fw && g_spu_async_task_tls) ? 256u : 50000u;
                   /* v242A V242A_LLSPIN (cellSpurs.c sets g_v242a_llspin; 0 = old): with scarce CPUs an SPU poll loop on
                    * an unchanged line goes to the notify-woken CV wait after g_v242a_ll_cv identical polls (old 50000)
@@ -1209,13 +1229,16 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
               } else {
                   t_bea = ea; t_bsame = 0;
                   memcpy(t_bline, ctx->resv_line, MFC_ATOMIC_LINE);
-                  {   extern
+                  {
+#if !defined(SPU_T2_ON)
+                      extern
 #if defined(_MSC_VER)
                       __declspec(thread)
 #else
                       __thread
 #endif
                       int g_spu_async_task_tls;
+#endif
                       if (g_spu_async_task_tls) {   /* v116: hot window + FTL TASK_SEES */
                           extern long long spu_task_last_change_us(int set);
                           extern void ps3_ftl(int, uint32_t, uint32_t);
@@ -1223,6 +1246,11 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                           ps3_ftl(2, ea, 0);
                       } }
               }
+#if defined(SPU_T2_ON)
+#  undef t_bea
+#  undef t_bsame
+#  undef t_bline
+#endif
           } }
         /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
          * used and the first word as it lands in BOTH places.
@@ -3625,7 +3653,7 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
      * these two reserved addresses as exitToKernelAddr / selectWorkloadAddr in
      * the SpursKernelContext (spurs_policy.c). */
     if (ctx->policy_mode) {
-        extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited;
+        SPU_T2_DECL(extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited;)
         if (ctx->pc == SPURS_PM_EXIT_TO_KERNEL_LS) {
             /* Module exit: the workload returned to the kernel (drained/yield).
              * Print gated: fires once per policy run = thousands/sec. */
@@ -3644,7 +3672,7 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
              * (One virtual SPU per workload here, so nothing ever preempts.) */
             unsigned n = ++g_spurs_pm_polls;
             if (n == 1) {   /* v31 SPURS_PAR_KICK: wake the other lanes now */
-                extern SPU_PM_TLS void (*g_spurs_pm_poll_hook)(void);
+                SPU_T2_DECL(extern SPU_PM_TLS void (*g_spurs_pm_poll_hook)(void);)
                 void (*h)(void) = g_spurs_pm_poll_hook;
                 if (h) { g_spurs_pm_poll_hook = 0; h(); }
             }
@@ -4443,7 +4471,7 @@ void spu_miss_stats_record(int img, int ovl, uint32_t pc, double ms)
 }
 
 /* v30c: GETLLARs that re-read an unchanged line (= polling/waiting, not compute); per host thread. */
-SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls = 0;
+SPU_T2_DECL(SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls = 0;)
 volatile int g_v242a_llspin = 0;                                  /* v242A V242A_LLSPIN, set by cellSpurs.c (0 = old) */
 volatile unsigned g_v242a_ll_cv = 50000u, g_v242a_ll_y = 2000u;   /* v242A thresholds (cellSpurs.c sets them) */
 SPU_THREAD_LOCAL spu_laneprof_tls g_spu_lp;   /* v96a [LANEPROF] */
@@ -4499,6 +4527,11 @@ int v246c_dmapf_init(void)
 /* [DMASTAT]: per-thread counters (spu_dma.h) folded into globals every 16k transfers; the thread
  * whose fold crosses a 10 s boundary prints. Fast path only. */
 SPU_THREAD_LOCAL spu_dmastat_tls g_spu_dmastat;
+#if defined(__APPLE__)
+/* mfc_do_transfer (spu_dma.h): &g_spu_dmastat through a call, only when [DMASTAT] is on. Written there as
+ * `dmastat ? &g_spu_dmastat : 0`, clang computed the address (a _tlv_get_addr call) on every DMA. */
+__attribute__((noinline)) spu_dmastat_tls* spu_dmastat_get(void) { return &g_spu_dmastat; }
+#endif
 static volatile long long s_ds[8];
 static volatile long long s_ds_t0 = 0;
 void spu_dmastat_flush(void)

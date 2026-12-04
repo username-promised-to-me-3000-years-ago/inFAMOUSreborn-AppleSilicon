@@ -289,7 +289,8 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
         gcm_note_spu_vram_dma(mfc_is_put(cmd), (uint32_t)ea, size, spu->image_id);
     const int dmastat = __builtin_expect(g_spu_dmastat_enabled, 0);
 #if defined(__APPLE__)   /* NFS #13: no thread-local call (_tlv_get_addr) on every DMA when [DMASTAT] is off */
-    spu_dmastat_tls* st = dmastat ? &g_spu_dmastat : (spu_dmastat_tls*)0;
+    extern spu_dmastat_tls* spu_dmastat_get(void);   /* spu_channels.c, not inlined: clang hoisted &g_spu_dmastat */
+    spu_dmastat_tls* st = dmastat ? spu_dmastat_get() : (spu_dmastat_tls*)0;
 #else
     spu_dmastat_tls* st = &g_spu_dmastat;
 #endif
@@ -369,13 +370,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
     { extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);   /* v115 */
       if (g_ftl_line + 1u > 1u && mfc_is_put(cmd) && (uint32_t)ea < g_ftl_line + 128u && (uint32_t)ea + size > g_ftl_line)
           ps3_ftl(3, (uint32_t)ea, size); }
-    {   extern
+    {
+#if !defined(SPU_T2_ON)   /* Apple arm64: a spu_tlv2 field (spu_context.h) */
+        extern
 #if defined(_MSC_VER)
         __declspec(thread)
 #else
         __thread
 #endif
         int g_spu_async_task_tls;   /* v117 FIOSREQ: the FIOS task's DMAs */
+#endif
 #if defined(__APPLE__)   /* NFS #13: FIOSREQ only (ps3_fiosreq_dma returns at once without it): skip the thread-local */
         extern int g_fiosreq_on;
         if (__builtin_expect(g_fiosreq_on, 0) && g_spu_async_task_tls)

@@ -100,6 +100,22 @@ spu_hot_tls* spu_hot_slow(void)
     if (s_hot_key >= 0) pthread_setspecific((pthread_key_t)s_hot_key, p);
     return p;
 }
+__attribute__((noinline)) spu_hot_tls* spu_hot_tlv(void) { return &g_spu_hot_tls; }
+/* TLV round 2 (spu_context.h spu_tlv2). TLV2=0: the block lives in its own __thread variable and every use
+ * comes here (a call + _tlv_get_addr, as each old variable was). Read once; set at start only (the two blocks
+ * do not share state). */
+static __thread spu_tlv2 t_spu_t2_tlv;
+__attribute__((noinline)) spu_tlv2* spu_t2_slow(void)
+{
+    int g = __atomic_load_n(&g_spu_t2, __ATOMIC_RELAXED);
+    if (g < 0) {
+        const char* e = getenv("TLV2");
+        g = (e && e[0] == '0' && e[1] == 0) ? 0 : 1;
+        if (__atomic_exchange_n(&g_spu_t2, g, __ATOMIC_RELAXED) < 0)
+            fprintf(stderr, "[spu] TLV round 2: %s\n", g ? "on (hot block)" : "off (TLV2=0: own thread-local block)");
+    }
+    return g ? &SPU_HOT.t2 : &t_spu_t2_tlv;
+}
 /* PS3_AB phase change (ppu_loader.cpp): SPU_FAST_TLS_PHASE turns the inline read on and off. Slots stay set. */
 void spu_hot_ab_phase(int phase)
 {

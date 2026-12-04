@@ -185,12 +185,13 @@ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 #define SPU_PM_TLS _Thread_local
 #endif
 #endif
-SPU_PM_TLS volatile unsigned g_spurs_pm_polls = 0;   /* selectWorkload calls this run */
-SPU_PM_TLS volatile unsigned g_spurs_pm_exited = 0;  /* set when exitToKernel was taken */
+/* Apple arm64: these three are fields of this thread's spu_tlv2 (spu_context.h, TLV round 2). */
+SPU_T2_DECL(SPU_PM_TLS volatile unsigned g_spurs_pm_polls = 0;)   /* selectWorkload calls this run */
+SPU_T2_DECL(SPU_PM_TLS volatile unsigned g_spurs_pm_exited = 0;)  /* set when exitToKernel was taken */
 /* v31: one-shot hook called on the FIRST selectWorkload poll of a run (= the module
  * found work). cellSpurs.c arms it for rotate-mode runs of SPURS_PAR_LANES workloads so
  * the other lanes start helping while this lane drains the batch. */
-SPU_PM_TLS void (*g_spurs_pm_poll_hook)(void) = 0;
+SPU_T2_DECL(SPU_PM_TLS void (*g_spurs_pm_poll_hook)(void) = 0;)
 volatile unsigned g_wws_batch_gets = 0;   /* loadCommands (LS 0xC00) fetch count, spu_dma.h */
 
 /* v31d stall breaker: per (wid, lane) "start fresh on the next run" requests from the
@@ -952,7 +953,7 @@ int spurs_run_taskset_policy_probe(uint32_t taskset_ea, uint32_t taskid,
     ctx->gpr[5]._u32[0] = 0;
 
     g_spurs_pm_polls = 0; g_spurs_pm_exited = 0;
-    { extern volatile int g_abx; extern SPU_THREAD_LOCAL int g_spu_bo_reset; if (g_abx & 0x80) g_spu_bo_reset = 1; }   /* v132 */
+    { extern volatile int g_abx; SPU_T2_DECL(extern SPU_THREAD_LOCAL int g_spu_bo_reset;) if (g_abx & 0x80) g_spu_bo_reset = 1; }   /* v132 */
 
     fprintf(stderr, "[real-pm] RUN taskset=0x%08X task=%u spurs=0x%08X wkl=0x%llX wid=%u\n",
             taskset_ea, taskid, spurs_ea, (unsigned long long)wkl_data, wid);

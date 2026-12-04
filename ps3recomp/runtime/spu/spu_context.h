@@ -790,6 +790,24 @@ void spu_indirect_branch(spu_context* ctx);
  * g_irq_live_n at every lifted call site; in one block, the address the first read computed
  * serves the second (iPad: _tlv_get_addr was 2.3 % of all game CPU). Same values, same
  * thread, only the storage moved. Define the block with SPU_HOT_TLS_DEFINE. */
+#include <setjmp.h>
+/* TLV round 2 (12-04): per-thread values of the SPU run loop that were their own __thread variables, each a
+ * _tlv_get_addr call per use (Mac profile 12-04: 2.5 % of "spurs kernel 0", the busiest SPURS thread): the halt
+ * pad of spu_run_with_halt, the GETLLAR poll backoff, the policy-module poll counters. Same thread, same values,
+ * only the storage moved: the old names are macros (SPU_T2, below) and their declarations are skipped. */
+typedef struct spu_tlv2 {
+    int          halt_armed;       /* spu_channels.c s_spu_halt_armed: an spu_run_with_halt frame is armed  */
+    int          halt_fast;        /*   s_spu_halt_fastmode: that frame used the fast pad                    */
+    int          async_task;       /* spu_workload.c g_spu_async_task_tls: the async SPU task thread (FIOS) */
+    int          bo_reset;         /* spu_channels.c g_spu_bo_reset (v132)                                  */
+    uint32_t     bo_ea, bo_same;   /* spu_channels.c GETLLAR poll backoff: t_bea, t_bsame                  */
+    unsigned long long spin_polls; /* g_spu_spin_polls                                                     */
+    volatile unsigned pm_polls, pm_exited;   /* spurs_policy.c g_spurs_pm_polls, g_spurs_pm_exited      */
+    void       (*pm_poll_hook)(void);        /*   g_spurs_pm_poll_hook                                  */
+    uint8_t      bo_line[128];     /* t_bline (MFC_ATOMIC_LINE)                                            */
+    jmp_buf      halt_env;         /* s_spu_halt_env                                                       */
+    uint64_t     halt_bjb[32] __attribute__((aligned(16)));   /* s_spu_halt_bjb (spu_fjbuf, spu_fastjmp.h) */
+} spu_tlv2;
 typedef struct spu_hot_tls {
     void (*tramp)(spu_context*);
     int    irq_live_n;
@@ -806,6 +824,7 @@ typedef struct spu_hot_tls {
     void*        lk;
     void*        coh;              /* spu_coherency.c: t_coh_slots                              */
     void*        lln;              /* spu_coherency.c: t_ll_name (lock-line owner name)          */
+    spu_tlv2     t2;               /* TLV round 2 (see spu_tlv2)                                */
 } spu_hot_tls;
 extern __thread spu_hot_tls g_spu_hot_tls;
 #  define SPU_HOT_TLS 1
@@ -819,6 +838,7 @@ extern __thread spu_hot_tls g_spu_hot_tls;
  * (spu_hot_slow, spu_drain.c). -DSPU_HOT_TLV = plain __thread reads. */
 SPU_GATE long g_spu_hot_key = -2;
 spu_hot_tls* spu_hot_slow(void);
+spu_hot_tls* spu_hot_tlv(void);   /* &g_spu_hot_tls (spu_drain.c, not inlined) */
 static inline __attribute__((always_inline)) spu_hot_tls* spu_hot(void)
 {
     const long k = g_spu_hot_key;
@@ -829,17 +849,39 @@ static inline __attribute__((always_inline)) spu_hot_tls* spu_hot(void)
         if (__builtin_expect(p != 0, 1)) return p;
         return spu_hot_slow();
     }
-    if (k == -1) return &g_spu_hot_tls;
+    /* -1: through a call, not &g_spu_hot_tls here: clang computed that thread-local address ahead of the
+     * branch (a _tlv_get_addr call on every read, fast path included; seen at spu_drain_call.cold.1 and
+     * spu_run_with_halt entry). */
+    if (k == -1) return spu_hot_tlv();
     return spu_hot_slow();
 }
 #    define SPU_HOT_FAST 1
 #    define SPU_HOT (*spu_hot())
+/* TLV round 2: SPU_T2 = this thread's spu_tlv2. g_spu_t2: 1 in the hot block, 0 its own __thread block reached
+ * through a call per use (the old cost; TLV2=0, start only), -1 not decided yet (spu_t2_slow decides). */
+SPU_GATE int g_spu_t2 = -1;
+spu_tlv2* spu_t2_slow(void);
+#    define SPU_T2_ON 1
+#    define SPU_T2 (__builtin_expect(g_spu_t2 > 0, 1) ? &SPU_HOT.t2 : spu_t2_slow())
+#    define g_spu_bo_reset        (SPU_T2->bo_reset)
+#    define g_spu_async_task_tls  (SPU_T2->async_task)
+#    define g_spu_spin_polls      (SPU_T2->spin_polls)
+#    define g_spurs_pm_polls      (SPU_T2->pm_polls)
+#    define g_spurs_pm_exited     (SPU_T2->pm_exited)
+#    define g_spurs_pm_poll_hook  (SPU_T2->pm_poll_hook)
 #  else
 #    define SPU_HOT g_spu_hot_tls
 #  endif
 #  define g_spu_trampoline_fn (SPU_HOT.tramp)
 #else
 extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
+#endif
+/* SPU_T2_DECL(declaration): with SPU_T2_ON the name is a spu_tlv2 field (a macro), so the declaration of the
+ * old __thread variable is left out; everywhere else it is the declaration as before. */
+#if defined(SPU_T2_ON)
+#  define SPU_T2_DECL(...)
+#else
+#  define SPU_T2_DECL(...) __VA_ARGS__
 #endif
 
 /* Ring of the last PCs this SPU thread executed, for the unlifted-branch

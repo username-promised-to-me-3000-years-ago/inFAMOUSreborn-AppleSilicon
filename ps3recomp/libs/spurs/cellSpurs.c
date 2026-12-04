@@ -2385,7 +2385,7 @@ extern int spu_laneprof_on(void);
 #ifndef _WIN32
 #include <unistd.h>   /* sysconf (v96a) */
 #endif
-extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls;
+SPU_T2_DECL(extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls;)
 static struct LanePool* s_lp_all[16];
 /* v96a SPURS_LANE_SPIN_US (default 200; 0 = off; also off in PS3_AB phase 1 = "worker A off").
  * A parallel pass hands lanes 1..n-1 to the pool workers through a condition variable and the
@@ -2550,7 +2550,7 @@ static void bjev_add(unsigned long long t0, unsigned long long t1, int lane, int
 }
 static void bjc_pm(spu_lifted_entry_fn fn, int image_id, const uint8_t* pm, uint32_t sz, uint64_t arg, u32 wid, u32 ea, u32 lane)
 {
-    extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+    SPU_T2_DECL(extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;)
     if (!bj_on() || (int)wid != bjc_wid()) { spu_run_policy_module(fn, image_id, pm, sz, arg, wid, ea, lane); return; }
     const unsigned long long t0 = __rdtsc();
     spu_run_policy_module(fn, image_id, pm, sz, arg, wid, ea, lane);
@@ -2671,7 +2671,7 @@ static void bjc_report(void)
 static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn, int image_id, const uint8_t* pm,
                                      uint32_t sz, uint64_t arg, u32 wid, u32 ea, u32 lane)
 {
-    extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+    SPU_T2_DECL(extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;)
     const int cus = lp ? spurs_lane_chain_us() : 0;
     /* v132 ABX 0x02 "hot idle lanes": a lane whose run found nothing does NOT leave the round while another lane of
      * the pool is still inside its chain; it waits (cv_hot) until some lane finishes a BUSY run (its dependents may
@@ -3045,7 +3045,7 @@ static DWORD WINAPI spurs_lane_worker(LPVOID p)
         }
 #endif
         spurs_v97_pcore_sync(j.wid, "lane");   /* v97f */
-        extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+        SPU_T2_DECL(extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;)
         const int stats = spurs_stats_on();
         unsigned long long sp0 = stats ? g_spu_spin_polls : 0;
         LARGE_INTEGER q0, q1; if (stats) QueryPerformanceCounter(&q0);
@@ -3179,7 +3179,7 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
 static unsigned v242a_kernel_extra(struct LanePool* lp, long w, u32 sn, spu_lifted_entry_fn fn, int image_id, const uint8_t* pm,
                                    uint32_t sz, uint64_t arg, u32 wid, u32 ea)
 {
-    extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+    SPU_T2_DECL(extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;)
     unsigned sum = 0;
     if (!w) return 0;
     for (u32 o = (u32)(w + 1); o <= lp->nworkers; o += (u32)(w + 1)) {
@@ -3223,8 +3223,8 @@ static int spurs_par_kick_on(void)
 static unsigned spurs_run_lane_kickable(u32 wid, u32 nl, u32 sn, spu_lifted_entry_fn fn, int image_id,
                                         const uint8_t* pm, uint32_t sz, uint64_t arg, u32 ea)
 {
-    extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
-    extern SPU_PM_TLS void (*g_spurs_pm_poll_hook)(void);
+    SPU_T2_DECL(extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;)
+    SPU_T2_DECL(extern SPU_PM_TLS void (*g_spurs_pm_poll_hook)(void);)
     struct LanePool* lp = spurs_lane_pool(wid, nl);
     spurs_v97_pcore_sync(wid, "kernel");   /* v97f */
     AcquireSRWLockExclusive(&lp->lk);
@@ -3264,7 +3264,7 @@ static unsigned spurs_run_lanes_parallel(u32 wid, u32 nl, spu_lifted_entry_fn fn
     lp->done = 0; lp->gen++; lp->kick_tsc = __rdtsc();
     WakeAllConditionVariable(&lp->cv_go);
     ReleaseSRWLockExclusive(&lp->lk);
-    extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+    SPU_T2_DECL(extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;)
     const int stats = spurs_stats_on();
     LARGE_INTEGER q0, q1; if (stats) QueryPerformanceCounter(&q0);
     spurs_lane_run_chain(lp, fn, image_id, pm, sz, arg, wid, ea, 0);   /* v97f: was one run */
@@ -4500,7 +4500,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 if (s_ish < 0) { const char* e = getenv("SPURS_IDLE_SHIFT"); s_ish = e ? atoi(e) : 1; if (s_ish < 0) s_ish = 0; if (s_ish > 4) s_ish = 4; }
                 u32 cad = 1u << (s_idle[wid] > (u8)s_ish ? (u32)s_ish : s_idle[wid]);
                 if (!kicked && (k_pass_no & (cad - 1)) != 0) continue;
-                extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+                SPU_T2_DECL(extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;)
                 u32 polls_before = g_spurs_pm_polls;   /* heuristic only */
                 (void)polls_before;
 

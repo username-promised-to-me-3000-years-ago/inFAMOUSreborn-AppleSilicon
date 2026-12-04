@@ -838,7 +838,9 @@ static void spu_async_run(spu_async_job* j)
 /* v110: 1 on the async SPU task thread (inFamous: the FIOS streaming task). spu_channels.c's GETLLAR
  * spin backoff then waits on the context's channel CV (woken by the PPU's store to the reserved
  * queue line) instead of SwitchToThread-yielding for thousands of polls. */
-#if defined(_MSC_VER)
+#if defined(SPU_T2_ON)
+/* Apple arm64: a field of this thread's spu_tlv2 (spu_context.h, TLV round 2); the name is a macro. */
+#elif defined(_MSC_VER)
 __declspec(thread) int g_spu_async_task_tls = 0;
 #else
 __thread int g_spu_async_task_tls = 0;
