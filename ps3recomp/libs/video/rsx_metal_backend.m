@@ -49,6 +49,11 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <os/lock.h>
+#include <dirent.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #if __has_include(<MetalFX/MetalFX.h>)
 #import <MetalFX/MetalFX.h>
 #define PS3RECOMP_HAVE_METALFX 1
@@ -3367,6 +3372,176 @@ static u32 eng_surface_copy(void* user, u32 surface, u32 dst)
 
 /* ---- pipelines ----------------------------------------------------------- */
 
+/* PS3RECOMP_METAL_COMPILE_STATS=1 (test): time spent making guest shaders and
+ * pipelines on the render thread (HLSL -> MSL, MSL compile, pipeline state).
+ * Totals every 10 s (at the next compile), and each step of 16 ms or more. */
+static int    s_cst_on = -1;
+static double s_cst_ms[3], s_cst_max[3], s_cst_last;
+static unsigned s_cst_n[3];
+static double cst_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
+}
+static int cst_on(void)
+{
+    if (s_cst_on < 0) {
+        const char* e = getenv("PS3RECOMP_METAL_COMPILE_STATS");
+        s_cst_on = e && *e == '1';
+    }
+    return s_cst_on;
+}
+static void cst_add(int k, double t0, const char* what)
+{
+    static const char* const kn[3] = { "translate", "msl", "pso" };
+    const double now = cst_now_ms(), ms = now - t0;
+    s_cst_ms[k] += ms;
+    s_cst_n[k]++;
+    if (ms > s_cst_max[k]) s_cst_max[k] = ms;
+    if (ms >= 16.0) fprintf(stderr, "[mcompile] slow %s %.1f ms %s\n", kn[k], ms, what ? what : "");
+    if (now - s_cst_last < 10000.0) return;
+    s_cst_last = now;
+    fprintf(stderr, "[mcompile] totals: translate %u / %.0f ms (max %.1f), msl %u / %.0f ms (max %.1f), "
+                    "pso %u / %.0f ms (max %.1f)\n",
+            s_cst_n[0], s_cst_ms[0], s_cst_max[0], s_cst_n[1], s_cst_ms[1], s_cst_max[1],
+            s_cst_n[2], s_cst_ms[2], s_cst_max[2]);
+}
+
+/* Translated MSL on disk (from the NFS port's shader cache). HLSL -> MSL
+ * (glslang + SPIRV-Cross) is the slow step of a new program: ~14 ms each on
+ * the render thread (Mac M1 Max: 200 programs, 2.7 s in the first 4 minutes,
+ * up to 50 ms for one). Metal's own cache already makes the MSL compile
+ * cheap (0.25 ms). This keeps the MSL text by the HLSL's hash, in a folder
+ * named after this build's id (LC_UUID): a new build never reads an old
+ * translation, and the other build folders are removed at start.
+ * On by default in the iOS/tvOS app and the Mac .app (Library/Caches);
+ * a terminal run only with MSL_CACHE_DIR=<dir>. MSL_CACHE=0 off.
+ * MSL_CACHE_VERIFY=1 (test): translate anyway and compare with the file. */
+static int  s_mc_on = -1, s_mc_verify;
+static char s_mc_dir[1024];
+static char s_mc_buf[512 * 1024];
+static unsigned s_mc_hit, s_mc_miss, s_mc_checked, s_mc_differ;
+
+static void mc_rmtree_files(const char* dir)
+{
+    DIR* d = opendir(dir);
+    if (!d) return;
+    struct dirent* de;
+    char p[1400];
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+        unlink(p);
+    }
+    closedir(d);
+    rmdir(dir);
+}
+
+static int mc_on(void)
+{
+    if (s_mc_on >= 0) return s_mc_on;
+    s_mc_on = 0;
+    const char* e = getenv("MSL_CACHE");
+    if (e && *e == '0') return 0;
+    const char* v = getenv("MSL_CACHE_VERIFY");
+    s_mc_verify = v && *v == '1';
+    char base[900];
+    const char* d = getenv("MSL_CACHE_DIR");
+    if (d && *d) {
+        snprintf(base, sizeof base, "%s", d);
+    } else {
+        NSString* bid = [[NSBundle mainBundle] bundleIdentifier];
+        if (!bid) return 0;   /* a terminal run: no cache unless asked for */
+        NSString* c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        if (!c) return 0;
+        snprintf(base, sizeof base, "%s/%s/msl-cache", c.fileSystemRepresentation, bid.UTF8String);
+    }
+    u8 uuid[16] = {0};
+    const struct mach_header_64* h = (const struct mach_header_64*)_dyld_get_image_header(0);
+    if (h && h->magic == MH_MAGIC_64) {
+        const struct load_command* lc = (const struct load_command*)(h + 1);
+        for (u32 i = 0; i < h->ncmds; i++) {
+            if (lc->cmd == LC_UUID) { memcpy(uuid, ((const struct uuid_command*)lc)->uuid, 16); break; }
+            lc = (const struct load_command*)((const u8*)lc + lc->cmdsize);
+        }
+    }
+    char id[33];
+    for (int i = 0; i < 16; i++) snprintf(id + i * 2, 3, "%02x", uuid[i]);
+    [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:base]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    DIR* dir = opendir(base);
+    if (!dir) { fprintf(stderr, "[msl-cache] cannot open %s: off\n", base); return 0; }
+    struct dirent* de;
+    char old[1400];
+    while ((de = readdir(dir))) {
+        if (de->d_name[0] == '.' || !strcmp(de->d_name, id)) continue;
+        snprintf(old, sizeof old, "%s/%s", base, de->d_name);
+        mc_rmtree_files(old);
+    }
+    closedir(dir);
+    snprintf(s_mc_dir, sizeof s_mc_dir, "%s/%s", base, id);
+    mkdir(s_mc_dir, 0755);
+    s_mc_on = 1;
+    fprintf(stderr, "[msl-cache] %s%s\n", s_mc_dir, s_mc_verify ? " (verify)" : "");
+    return 1;
+}
+
+/* The file of one program and its second hash (checked on read). */
+static void mc_key(const char* hlsl, int stage, char* path, size_t pn, u64* h2, u32* len)
+{
+    *len = (u32)strlen(hlsl);
+    const u64 h1 = fnv1a64(hlsl, *len, 1469598103934665603ull);
+    *h2 = fnv1a64(hlsl, *len, 0x9E3779B97F4A7C15ull ^ ((u64)*len << 32) ^ (u64)stage);
+    snprintf(path, pn, "%s/%c%016llx.msl", s_mc_dir, stage == RSX_SHADER_STAGE_FRAGMENT ? 'f' : 'v',
+             (unsigned long long)h1);
+}
+
+/* 1 and the MSL in s_mc_buf when this program's translation is on disk. */
+static int mc_get(const char* hlsl, int stage)
+{
+    char path[1200];
+    u64 h2; u32 len;
+    mc_key(hlsl, stage, path, sizeof path, &h2, &len);
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned long long fh2 = 0; unsigned flen = 0;
+    char head[64];
+    int ok = fgets(head, sizeof head, f) && sscanf(head, "//mc %u %llx", &flen, &fh2) == 2 &&
+             flen == len && fh2 == h2;
+    size_t n = ok ? fread(s_mc_buf, 1, sizeof s_mc_buf - 1, f) : 0;
+    fclose(f);
+    if (!ok || n == 0 || n >= sizeof s_mc_buf - 1) return 0;
+    s_mc_buf[n] = 0;
+    return 1;
+}
+
+static void mc_put(const char* hlsl, int stage, const char* msl)
+{
+    char path[1200], tmp[1300];
+    u64 h2; u32 len;
+    mc_key(hlsl, stage, path, sizeof path, &h2, &len);
+    snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
+    FILE* f = fopen(tmp, "wb");
+    if (!f) return;
+    fprintf(f, "//mc %u %llx\n", len, (unsigned long long)h2);
+    const size_t n = strlen(msl);
+    const int ok = fwrite(msl, 1, n, f) == n;
+    if (fclose(f) == 0 && ok) rename(tmp, path);
+    else unlink(tmp);
+}
+
+static void mc_log(void)
+{
+    const unsigned all = s_mc_hit + s_mc_miss;
+    if (all != 1 && all % 50) return;
+    if (s_mc_verify)
+        fprintf(stderr, "[msl-cache] %u hits, %u misses; verify: %u checked, %u differ\n",
+                s_mc_hit, s_mc_miss, s_mc_checked, s_mc_differ);
+    else
+        fprintf(stderr, "[msl-cache] %u hits, %u misses\n", s_mc_hit, s_mc_miss);
+}
+
 static id<MTLFunction> eng_function(const char* hlsl, int stage,
                                     const char* what)
 {
@@ -3379,14 +3554,38 @@ static id<MTLFunction> eng_function(const char* hlsl, int stage,
     char name[64];
     snprintf(name, sizeof name, "%s_%016llx.hlsl", what, (unsigned long long)hash);
     dump_shader(name, hlsl);
-    if (rsx_hlsl_to_msl(hlsl, stage, s_msl, sizeof s_msl, s_log, sizeof s_log) != 0) {
+    double t0 = cst_on() ? cst_now_ms() : 0.0;
+    const int cached = mc_on() && mc_get(hlsl, stage);
+    int tr = 0;
+    if (cached && !s_mc_verify) {
+        memcpy(s_msl, s_mc_buf, strlen(s_mc_buf) + 1);
+    } else {
+        tr = rsx_hlsl_to_msl(hlsl, stage, s_msl, sizeof s_msl, s_log, sizeof s_log);
+        if (tr == 0 && s_mc_on > 0) {
+            if (cached) {
+                s_mc_checked++;
+                if (strcmp(s_mc_buf, s_msl)) {
+                    s_mc_differ++;
+                    fprintf(stderr, "[msl-cache] %s %016llx: file differs from a new translation\n",
+                            what, (unsigned long long)hash);
+                }
+            } else {
+                mc_put(hlsl, stage, s_msl);
+            }
+        }
+    }
+    if (s_mc_on > 0) { if (cached) s_mc_hit++; else s_mc_miss++; mc_log(); }
+    if (t0 > 0.0) cst_add(0, t0, what);
+    if (tr != 0) {
         fprintf(stderr, "[rsx engine/metal] %s %016llx: %s\n", what,
                 (unsigned long long)hash, s_log);
     } else {
         snprintf(name, sizeof name, "%s_%016llx.msl", what, (unsigned long long)hash);
         dump_shader(name, s_msl);
         snprintf(name, sizeof name, "%s %016llx", what, (unsigned long long)hash);
+        if (t0 > 0.0) t0 = cst_now_ms();
         fn = compile_guest_function(s_msl, name, stage == RSX_SHADER_STAGE_FRAGMENT);
+        if (t0 > 0.0) cst_add(1, t0, what);
     }
     s_eng_func[s_eng_func_count].hash = hash;
     s_eng_func[s_eng_func_count].fn   = fn;
@@ -3459,8 +3658,10 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     }
 
     NSError* err = nil;
+    const double pt0 = cst_on() ? cst_now_ms() : 0.0;
     id<MTLRenderPipelineState> pso =
         [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (pt0 > 0.0) cst_add(2, pt0, NULL);
     if (!pso) {
         fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
                 [[err localizedDescription] UTF8String]);
