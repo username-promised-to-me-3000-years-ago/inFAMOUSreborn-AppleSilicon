@@ -2263,6 +2263,11 @@ static u8  s_eng_obj_bc[ENG_MAX_OBJECTS];   /* 1-3: a BC1-3 texture held as RGBA
  * only after the encoder is past every batch that names it). NFS port:
  * metal-stencil-view. PS3RECOMP_METAL_SV_CACHE=0: a new view each resolve. */
 static id<MTLTexture> s_eng_stencil_view[ENG_MAX_OBJECTS];
+/* A view handle (eng_surface_view): the surface it was cut from. A GPU read of the
+ * view also keeps the parent's texture busy for the pool (NFS port:
+ * metal-surface-views), so a pooled parent is never handed out while a commit
+ * still reads it through a view. 0 for a texture that is not a view. */
+static u32 s_eng_view_parent[ENG_MAX_OBJECTS];
 static u32 s_eng_serial = 1;              /* the commit being recorded */
 static _Atomic u32 s_eng_done_serial;     /* last commit known finished */
 static id<MTLCommandBuffer> s_eng_flight_cb[ENG_FLIGHT];
@@ -2318,7 +2323,7 @@ typedef struct { u64 key; id<MTLSamplerState> samp; } EngSampler;
 static EngSampler s_eng_samp[ENG_MAX_SAMPLERS];
 static u32 s_eng_samp_count;
 
-typedef struct { u32 surface, remap, format, view; } EngView;
+typedef struct { u32 surface, swizzle, view; } EngView;   /* swizzle: the 4 selectors, one byte each */
 static EngView s_eng_view[ENG_MAX_VIEWS];
 static u32 s_eng_view_count;
 
@@ -2680,6 +2685,7 @@ static u32 eng_obj_add(id<MTLTexture> t)
     }
     s_eng_obj[slot] = t;
     s_eng_obj_use[slot] = 0;
+    s_eng_view_parent[slot] = 0;
     s_eng_obj_born[slot] = s_eng_serial;
     s_eng_obj_bc[slot] = 0;
     return slot + 1;
@@ -2691,11 +2697,19 @@ static id<MTLTexture> eng_obj(u32 handle)
     return s_eng_obj[handle - 1];
 }
 
+/* The commit being encoded reads this object (and the surface a view was cut from). */
+static inline void eng_note_read(u32 handle)
+{
+    s_eng_obj_use[handle - 1] = s_eng_enc_serial;
+    const u32 parent = s_eng_view_parent[handle - 1];
+    if (parent) s_eng_obj_use[parent - 1] = s_eng_enc_serial;
+}
+
 /* eng_obj for the encode: notes that the commit being encoded reads it. */
 static id<MTLTexture> eng_obj_enc(u32 handle)
 {
     if (!handle || handle > __atomic_load_n(&s_eng_obj_count, __ATOMIC_RELAXED)) return nil;
-    s_eng_obj_use[handle - 1] = s_eng_enc_serial;
+    eng_note_read(handle);
     return s_eng_obj[handle - 1];
 }
 
@@ -2748,6 +2762,27 @@ static void eng_obj_wait_idle(u32 handle)
 #define ENG_POOL_FRAMES 120u
 typedef struct { u32 fmt, w, h, use; } eng_pool_key;
 static id<MTLTexture> s_pool_tex[ENG_POOL_MAX];
+/* NFS port metal-surface-views: the last swizzled view of a pooled texture goes
+ * into the pool with it and back out with it, so a texture recycled every frame
+ * (feedback copy, depth colour copy) does not need a new view every frame. A view
+ * aliases the texture's storage; it holds no pixels of its own.
+ * PS3RECOMP_METAL_VIEW_POOL=0: no carried views and no identity shortcut
+ * (eng_surface_view). PS3RECOMP_METAL_VIEW_STATS=1 logs [view] counts. */
+typedef struct { id<MTLTexture> tex; u32 swizzle; } EngPoolView;
+static EngPoolView s_pool_view[ENG_POOL_MAX];
+static EngPoolView s_eng_obj_view[ENG_MAX_OBJECTS];   /* by slot: the view carried with a pooled texture */
+static int s_view_pool = -1, s_view_stats;
+static u64 s_view_identity, s_view_live, s_view_pooled, s_view_new;
+static int eng_view_pool_on(void)
+{
+    if (s_view_pool < 0) {
+        const char* e = getenv("PS3RECOMP_METAL_VIEW_POOL");
+        const char* st = getenv("PS3RECOMP_METAL_VIEW_STATS");
+        s_view_stats = st && *st == '1';
+        s_view_pool = !(e && *e == '0');
+    }
+    return s_view_pool;
+}
 static eng_pool_key s_pool_key[ENG_POOL_MAX];
 static u32 s_pool_bytes_at[ENG_POOL_MAX], s_pool_frame_at[ENG_POOL_MAX];
 static u32 s_pool_use_at[ENG_POOL_MAX];                /* last commit that read it */
@@ -2773,6 +2808,8 @@ static void eng_pool_drop_at(u32 k)
     s_pool_bytes -= s_pool_bytes_at[k];
     s_pool_n--;
     s_pool_tex[k] = s_pool_tex[s_pool_n];
+    s_pool_view[k] = s_pool_view[s_pool_n];
+    s_pool_view[s_pool_n].tex = nil;
     s_pool_key[k] = s_pool_key[s_pool_n];
     s_pool_bytes_at[k] = s_pool_bytes_at[s_pool_n];
     s_pool_frame_at[k] = s_pool_frame_at[s_pool_n];
@@ -2795,17 +2832,23 @@ static u32 eng_pool_new(MTLTextureDescriptor* td)
     id<MTLTexture> t = nil;
     const u32 done = atomic_load_explicit(&s_eng_done_serial, memory_order_acquire);
     int busy = 0;
+    EngPoolView view = { nil, 0 };
     for (u32 k = 0; on && k < s_pool_n; k++)
         if (!memcmp(&s_pool_key[k], &key, sizeof key)) {
             if (s_pool_use_at[k] > done) { busy = 1; continue; }
             t = s_pool_tex[k];
+            view = s_pool_view[k];
             eng_pool_drop_at(k);
             break;
         }
     if (t) s_pool_hit++; else { s_pool_miss++; s_pool_busy += busy; }
     if (!t) t = [s_dev newTextureWithDescriptor:td];
     const u32 h = eng_obj_add(t);
-    if (h && on) { s_eng_obj_pool[h - 1] = 1; s_eng_obj_pkey[h - 1] = key; }
+    if (h && on) {
+        s_eng_obj_pool[h - 1] = 1;
+        s_eng_obj_pkey[h - 1] = key;
+        s_eng_obj_view[h - 1] = view;
+    }
     return h;
 }
 
@@ -2823,6 +2866,7 @@ static void eng_obj_drop_tex(u32 i)
                 eng_pool_drop_at(old);
             }
             s_pool_tex[s_pool_n] = s_eng_obj[i];
+            s_pool_view[s_pool_n] = s_eng_obj_view[i];
             s_pool_key[s_pool_n] = key;
             s_pool_bytes_at[s_pool_n] = bytes;
             s_pool_frame_at[s_pool_n] = s_pool_frame;
@@ -2833,12 +2877,19 @@ static void eng_obj_drop_tex(u32 i)
     }
     s_eng_obj_pool[i] = 0;
     s_eng_stencil_view[i] = nil;
+    s_eng_obj_view[i].tex = nil;
     s_eng_obj[i] = nil;
 }
 
 /* Once a frame: let go of what nobody took for ENG_POOL_FRAMES frames. */
 static void eng_pool_tick(void)
 {
+    if (s_view_stats && s_pool_frame % 300u == 0) {
+        fprintf(stderr, "[view] 300 frames: %llu identity (no view), %llu live, %llu from the pool, %llu new\n",
+                (unsigned long long)s_view_identity, (unsigned long long)s_view_live,
+                (unsigned long long)s_view_pooled, (unsigned long long)s_view_new);
+        s_view_identity = s_view_live = s_view_pooled = s_view_new = 0;
+    }
     s_pool_frame++;
     for (u32 k = 0; k < s_pool_n;) {
         if (s_pool_frame - s_pool_frame_at[k] > ENG_POOL_FRAMES) eng_pool_drop_at(k);
@@ -3066,7 +3117,11 @@ static void eng_shutdown(void* user)
         for (u32 i = 0; i < ENG_STAGE_RING; i++) s_eng_ring[i].last_serial = 0;
         s_eng_obj_retired_n = 0;
     }
-    for (u32 i = 0; i < s_eng_obj_count; i++) { s_eng_obj[i] = nil; s_eng_stencil_view[i] = nil; }
+    for (u32 i = 0; i < s_eng_obj_count; i++) {
+        s_eng_obj[i] = nil;
+        s_eng_stencil_view[i] = nil;
+        s_eng_obj_view[i].tex = nil;
+    }
     memset(s_eng_obj_pool, 0, sizeof s_eng_obj_pool);
     while (s_pool_n) eng_pool_drop_at(s_pool_n - 1u);
     for (u32 i = 0; i < s_eng_pipe_count; i++) {
@@ -3281,26 +3336,43 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
     (void)user;
     id<MTLTexture> t = eng_obj(surface);
     if (!t) return 0;
-    for (u32 i = 0; i < s_eng_view_count; i++)
-        if (s_eng_view[i].surface == surface && s_eng_view[i].remap == remap &&
-            s_eng_view[i].format == rsx_format)
-            return s_eng_view[i].view;
-    if (s_eng_view_count >= ENG_MAX_VIEWS) return 0;
+    const int pool = eng_view_pool_on();
     u8 sel[4];
     rsx_texture_component_remap(remap, rsx_format & 0x9Fu, sel);
-    id<MTLTexture> v =
-        [t newTextureViewWithPixelFormat:[t pixelFormat]
-                             textureType:MTLTextureType2D
-                                  levels:NSMakeRange(0, 1)
-                                  slices:NSMakeRange(0, 1)
-                                 swizzle:MTLTextureSwizzleChannelsMake(
-                                             swizzle_sel(sel[1]), swizzle_sel(sel[2]),
-                                             swizzle_sel(sel[3]), swizzle_sel(sel[0]))];
+    /* Surfaces, feedback copies and depth colour copies are one-level, one-slice 2D
+     * textures, so an identity crossbar reads the texture itself: no view. */
+    if (pool && sel[0] == 3 && sel[1] == 0 && sel[2] == 1 && sel[3] == 2) {
+        if (s_view_stats) s_view_identity++;
+        return 0;   /* the engine binds the surface itself */
+    }
+    const u32 swz = (u32)sel[0] | (u32)sel[1] << 8 | (u32)sel[2] << 16 | (u32)sel[3] << 24;
+    for (u32 i = 0; i < s_eng_view_count; i++)
+        if (s_eng_view[i].surface == surface && s_eng_view[i].swizzle == swz) {
+            if (s_view_stats) s_view_live++;
+            return s_eng_view[i].view;
+        }
+    if (s_eng_view_count >= ENG_MAX_VIEWS) return 0;
+    EngPoolView* carried = &s_eng_obj_view[surface - 1];
+    id<MTLTexture> v = nil;
+    if (pool && carried->tex && carried->swizzle == swz && [carried->tex parentTexture] == t) {
+        v = carried->tex;
+        if (s_view_stats) s_view_pooled++;
+    } else {
+        v = [t newTextureViewWithPixelFormat:[t pixelFormat]
+                                 textureType:MTLTextureType2D
+                                      levels:NSMakeRange(0, 1)
+                                      slices:NSMakeRange(0, 1)
+                                     swizzle:MTLTextureSwizzleChannelsMake(
+                                                 swizzle_sel(sel[1]), swizzle_sel(sel[2]),
+                                                 swizzle_sel(sel[3]), swizzle_sel(sel[0]))];
+        if (s_view_stats) s_view_new++;
+        if (pool && v && s_eng_obj_pool[surface - 1]) { carried->tex = v; carried->swizzle = swz; }
+    }
     const u32 handle = eng_obj_add(v);
     if (!handle) return 0;
+    s_eng_view_parent[handle - 1] = surface;
     s_eng_view[s_eng_view_count].surface = surface;
-    s_eng_view[s_eng_view_count].remap   = remap;
-    s_eng_view[s_eng_view_count].format  = rsx_format;
+    s_eng_view[s_eng_view_count].swizzle = swz;
     s_eng_view[s_eng_view_count].view    = handle;
     s_eng_view_count++;
     return handle;
@@ -4154,7 +4226,7 @@ static void eng_enc_state_reset(EngEncState* st)
 static inline const void* eng_obj_enc_raw(u32 handle)
 {
     if (!handle || handle > __atomic_load_n(&s_eng_obj_count, __ATOMIC_RELAXED)) return NULL;
-    s_eng_obj_use[handle - 1] = s_eng_enc_serial;
+    eng_note_read(handle);
     return (__bridge const void*)s_eng_obj[handle - 1];
 }
 
