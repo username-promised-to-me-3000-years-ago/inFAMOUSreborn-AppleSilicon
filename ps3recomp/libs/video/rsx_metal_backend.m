@@ -4107,7 +4107,8 @@ static void eng_pipeline_release(void* user, u32 pipeline)
 /* ---- per-draw binding ---------------------------------------------------- */
 
 /* RSX thread trim 3 switches (Apple, Metal encode). NAME=0 is the old path,
- * NAME=1 the new one; with neither, `def`. NAME_PHASE=0|1 (A/B test): on only
+ * NAME=1 the new one; with neither, `def` (all three on since the iPad A/B
+ * of 12-04: +0.37 +- 0.11 fps paired). NAME_PHASE=0|1 (A/B test): on only
  * in PS3_AB phases of that parity. Read where each takes effect: per bind for
  * FCB_DEDUP, once per render encoder for the encode switches. */
 extern volatile int g_ab_phase;
@@ -4295,7 +4296,7 @@ static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
     (void)user;
     (void)eng_rec_room();
     if (bytes && s_eng_fcb_valid && bytes == s_eng_fcb_bytes && s_eng_stage &&
-        eng_sw(&s_sw_fcb, 0) && !memcmp(s_eng_stage + s_eng_fcb_off, data, bytes)) {
+        eng_sw(&s_sw_fcb, 1) && !memcmp(s_eng_stage + s_eng_fcb_off, data, bytes)) {
         s_eng_pending.ps_cb_off   = s_eng_fcb_off;
         s_eng_pending.ps_cb_bytes = bytes;
         return;
@@ -4352,7 +4353,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
     if (!vertex_count || !stride) return;
     if (!eng_rec_room()) { s_eng_dropped++; return; }
     u32 vb_off = 0, ib_off = 0;
-    if (eng_sw(&s_sw_vb_base, 0) && eng_vb_base_ok()) {
+    if (eng_sw(&s_sw_vb_base, 1) && eng_vb_base_ok()) {
         /* ENC_VB_BASE: start the vertices on a multiple of the stride, so
          * every staged draw binds the stage at offset 0 (up to one stride of
          * padding per draw). Only the layout of the stage changes. */
@@ -4554,8 +4555,8 @@ static void eng_enc_state_reset(EngEncState* st)
 {
     memset(st, 0, sizeof *st);
     st->cull = st->wind = -1;
-    st->tex_same = eng_sw(&s_sw_tex_same, 0);
-    st->vb_base  = eng_sw(&s_sw_vb_base, 0) && eng_vb_base_ok();
+    st->tex_same = eng_sw(&s_sw_tex_same, 1);
+    st->vb_base  = eng_sw(&s_sw_vb_base, 1) && eng_vb_base_ok();
 }
 
 /* eng_obj_enc without ARC traffic, for eng_encode_draw. */
