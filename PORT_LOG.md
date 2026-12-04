@@ -167,6 +167,28 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-04 (afternoon) — Pooled colour targets (RT_POOL, on)
+
+Notes: `$WORK_DIR/notes/rsx-trim.md` (trim 4).
+
+- **Cause:** the engine remakes ~9 colour targets every frame (4 addresses switch
+  size each frame). Each was a new Metal texture (`eng_color_target_create` 2 %,
+  AGX texture init 2.3 % of the RSX thread).
+- **Fix** (Apple only): unseeded colour targets come from the texture pool.
+  A new shared Metal texture reads as 0; a pooled one holds old data. So the first
+  load of a pooled target is a clear to 0 (`RT_POOL_ZERO`). Output stays the same.
+- **Exact:** reads of a target before anything wrote it (`RT_FRESH_STATS=1`):
+  only pass loads (all cleared to 0); 0 samples, 0 copies, 0 CPU reads, 0 presents.
+  Mac `runs/20261204-123236-rtpool1` / `-rtpool0`; iPad `runs/20261204-123256-ipad-rtfresh`.
+- **iPad in-run A/B** (480 s, paired, n=18): **+0.63 ± 0.11 fps (+1.1 %)**
+  (`runs/20261204-123742-ipad-rtpool-ab`). Default on; `RT_POOL=0` = old path.
+- **Tried and dropped:** `TGT_MEMO` (reuse last target set when nothing changed):
+  exact (TGT_VERIFY 67M, 0 differ) but iPad A/B −0.08 ± 0.12.
+- New test logs: `RT_FRESH_STATS=1` (`[rtfresh]`), `SURF_CHURN=1` (`[surfchurn]`).
+- The iPad slow spell (44 fps) was gone in these runs: 54–56 fps.
+- Left in the RSX profile (shared code): XXH3 of vertex data (geometry memo),
+  draw record copy in `eng_draw_arena` (~1.6 %).
+
 ## 2026-12-04 — iPad tests, freeze cause, shader prewarm, RSX encode trims
 
 **iPad tests** (coordinator's list):
