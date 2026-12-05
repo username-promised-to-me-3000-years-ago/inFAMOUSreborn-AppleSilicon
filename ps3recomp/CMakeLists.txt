@@ -477,6 +477,11 @@ if(PS3RECOMP_BUILD_TESTS)
     # the suite runs everywhere -- and is the arm64 memory-model regression
     # net for the lv2 sync primitives.
     add_subdirectory(tests/sync_stress)
+    # The sysPrxForUser lightweight sync HLE (lwmutex, lwcond, spinlock in
+    # runtime/ppu/ppu_sysprx.cpp). POSIX only for now (it has only been run there).
+    if(NOT WIN32)
+        add_subdirectory(tests/lwsync_stress)
+    endif()
     # cellFiber switches contexts with Windows fibers on Windows and ucontext
     # everywhere else. Apple deprecated the ucontext routines and gates both
     # them and the shape of ucontext_t on _XOPEN_SOURCE, so whether that path
