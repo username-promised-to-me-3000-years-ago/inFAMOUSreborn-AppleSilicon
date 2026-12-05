@@ -1433,6 +1433,177 @@ static int test5_rwlock_ownership(void)
 /* =========================================================================
  * main
  * ========================================================================= */
+/* =========================================================================
+ * TEST 7 -- Event flags: set / wait (OR, AND, CLEAR) / clear / get
+ *
+ * A set is idempotent, so counting needs a handshake. Each pair i uses
+ * request bit i and ack bit 32+i: the setter sets i and waits for 32+i
+ * (OR|CLEAR); the waiter waits for i (OR|CLEAR), counts, sets 32+i. One AND
+ * trio: two setters set bits 48 and 49, an AND|CLEAR waiter wakes only with
+ * both and acks 50 and 51. A noise thread sets and clears bits 56..59 (clear
+ * keeps every other bit) and reads the pattern. Waits are timed (10 s), so a
+ * lost wakeup shows as ETIMEDOUT (with the bit still set) instead of a hang. Afterwards every round
+ * must be counted exactly once and no request/ack bit may be left set.
+ * ========================================================================= */
+#define T7_PAIRS   6
+#define T7_ROUNDS  1500
+#define T7_TMO_US  10000000ull   /* 10 s: a loaded shared Mac can starve a thread for 2 s */
+
+typedef struct {
+    uint32_t flag_id;
+    LONG volatile got[T7_PAIRS];
+    LONG volatile and_got;
+    LONG volatile stop;
+} t7_shared;
+typedef struct { t7_shared* sh; int i; uint32_t seed; } t7_arg;
+
+/* sys_event_flag_wait's 4th arg is a result pointer; the timeout is the 5th (gpr[7]). */
+static int32_t t7_wait_raw(ppu_context* ctx, uint32_t id, uint64_t bits, uint32_t mode, uint32_t res_addr)
+{
+    ctx->gpr[3] = id; ctx->gpr[4] = bits; ctx->gpr[5] = mode; ctx->gpr[6] = res_addr; ctx->gpr[7] = T7_TMO_US;
+    return (int32_t)sys_event_flag_wait(ctx);
+}
+
+static unsigned __stdcall t7_setter(void* p)
+{
+    t7_arg* a = (t7_arg*)p; t7_shared* sh = a->sh;
+    uint32_t tid = alloc_tid(); t_tid = tid;
+    ppu_context ctx; ctx_init_for_thread(&ctx, tid);
+    uint32_t res = guest_alloc(8), rng = a->seed;
+    const uint64_t req = 1ull << a->i, ack = 1ull << (32 + a->i);
+    for (int r = 0; r < T7_ROUNDS; r++) {
+        if ((xorshift32(&rng) & 7) == 0) Sleep(0);
+        call2((int64_t(*)(ppu_context*))sys_event_flag_set, &ctx, sh->flag_id, req);
+        int32_t rc = t7_wait_raw(&ctx, sh->flag_id, ack, SYS_EVENT_FLAG_WAIT_OR | SYS_EVENT_FLAG_WAIT_CLEAR, res);
+        if (rc != CELL_OK) { fail("test7", "setter %d round %d: ack wait rc=0x%08X", a->i, r, (unsigned)rc); return 1; }
+    }
+    return 0;
+}
+
+static unsigned __stdcall t7_waiter(void* p)
+{
+    t7_arg* a = (t7_arg*)p; t7_shared* sh = a->sh;
+    uint32_t tid = alloc_tid(); t_tid = tid;
+    ppu_context ctx; ctx_init_for_thread(&ctx, tid);
+    uint32_t res = guest_alloc(8);
+    const uint64_t req = 1ull << a->i, ack = 1ull << (32 + a->i);
+    for (int r = 0; r < T7_ROUNDS; r++) {
+        int32_t rc = t7_wait_raw(&ctx, sh->flag_id, req, SYS_EVENT_FLAG_WAIT_OR | SYS_EVENT_FLAG_WAIT_CLEAR, res);
+        if (rc != CELL_OK) { fail("test7", "waiter %d round %d: req wait rc=0x%08X", a->i, r, (unsigned)rc); return 1; }
+        InterlockedIncrement(&sh->got[a->i]);
+        call2((int64_t(*)(ppu_context*))sys_event_flag_set, &ctx, sh->flag_id, ack);
+    }
+    return 0;
+}
+
+static unsigned __stdcall t7_and_setter(void* p)
+{
+    t7_arg* a = (t7_arg*)p; t7_shared* sh = a->sh;   /* a->i = 0 or 1 */
+    uint32_t tid = alloc_tid(); t_tid = tid;
+    ppu_context ctx; ctx_init_for_thread(&ctx, tid);
+    uint32_t res = guest_alloc(8), rng = a->seed;
+    for (int r = 0; r < T7_ROUNDS; r++) {
+        if ((xorshift32(&rng) & 3) == 0) Sleep(0);
+        call2((int64_t(*)(ppu_context*))sys_event_flag_set, &ctx, sh->flag_id, 1ull << (48 + a->i));
+        int32_t rc = t7_wait_raw(&ctx, sh->flag_id, 1ull << (50 + a->i), SYS_EVENT_FLAG_WAIT_OR | SYS_EVENT_FLAG_WAIT_CLEAR, res);
+        if (rc != CELL_OK) { fail("test7", "and-setter %d round %d: ack wait rc=0x%08X", a->i, r, (unsigned)rc); return 1; }
+    }
+    return 0;
+}
+
+static unsigned __stdcall t7_and_waiter(void* p)
+{
+    t7_arg* a = (t7_arg*)p; t7_shared* sh = a->sh;
+    uint32_t tid = alloc_tid(); t_tid = tid;
+    ppu_context ctx; ctx_init_for_thread(&ctx, tid);
+    uint32_t res = guest_alloc(8);
+    for (int r = 0; r < T7_ROUNDS; r++) {
+        int32_t rc = t7_wait_raw(&ctx, sh->flag_id, (1ull << 48) | (1ull << 49), SYS_EVENT_FLAG_WAIT_AND | SYS_EVENT_FLAG_WAIT_CLEAR, res);
+        if (rc != CELL_OK) { fail("test7", "and-waiter round %d: wait rc=0x%08X", r, (unsigned)rc); return 1; }
+        /* the result is the pattern at wake-up, big-endian: both bits must be in it */
+        uint64_t got = 0; for (int k = 0; k < 8; k++) got = (got << 8) | g_guest_mem[res + k];
+        if ((got & (3ull << 48)) != (3ull << 48)) fail("test7", "and-waiter round %d: woke with pattern 0x%016llX", r, (unsigned long long)got);
+        InterlockedIncrement(&sh->and_got);
+        call2((int64_t(*)(ppu_context*))sys_event_flag_set, &ctx, sh->flag_id, 3ull << 50);
+    }
+    return 0;
+}
+
+static unsigned __stdcall t7_noise(void* p)
+{
+    t7_arg* a = (t7_arg*)p; t7_shared* sh = a->sh;
+    uint32_t tid = alloc_tid(); t_tid = tid;
+    ppu_context ctx; ctx_init_for_thread(&ctx, tid);
+    uint32_t out = guest_alloc(8), rng = a->seed;
+    while (!ReadAcquire(&sh->stop)) {
+        const uint64_t b = 1ull << (56 + (xorshift32(&rng) & 3));
+        if (xorshift32(&rng) & 1) call2((int64_t(*)(ppu_context*))sys_event_flag_set, &ctx, sh->flag_id, b);
+        else                      call2((int64_t(*)(ppu_context*))sys_event_flag_clear, &ctx, sh->flag_id, ~b);
+        call2((int64_t(*)(ppu_context*))sys_event_flag_get, &ctx, sh->flag_id, out);
+        Sleep(0);
+    }
+    return 0;
+}
+
+static int test7_event_flags(void)
+{
+    const char* name = "test7_event_flags";
+    LONG before = g_fail_count;
+    ppu_context ctx; ctx_init_for_thread(&ctx, alloc_tid());
+
+    uint32_t attr = guest_alloc(16);
+    write_be32_host(attr + 0, SYS_SYNC_FIFO);
+    write_be32_host(attr + 4, 2);   /* SYS_SYNC_WAITER_MULTIPLE */
+    uint32_t id_addr = guest_alloc(4);
+    int32_t rc = call3((int64_t(*)(ppu_context*))sys_event_flag_create, &ctx, id_addr, attr, 0);
+    if (rc != CELL_OK) { fail(name, "flag_create rc=0x%08X", (unsigned)rc); return 1; }
+
+    static t7_shared sh; memset(&sh, 0, sizeof(sh)); sh.flag_id = read_be32(id_addr);
+    t7_arg args[2 * T7_PAIRS + 4];
+    HANDLE th[2 * T7_PAIRS + 4]; int n = 0;
+    for (int i = 0; i < T7_PAIRS; i++) {
+        args[n] = (t7_arg){ &sh, i, g_seed ^ (0x9E3779B9u * (uint32_t)(i + 1)) };
+        th[n] = (HANDLE)_beginthreadex(NULL, 0, t7_waiter, &args[n], 0, NULL); n++;
+        args[n] = (t7_arg){ &sh, i, g_seed ^ (0x85EBCA6Bu * (uint32_t)(i + 1)) };
+        th[n] = (HANDLE)_beginthreadex(NULL, 0, t7_setter, &args[n], 0, NULL); n++;
+    }
+    for (int i = 0; i < 2; i++) {
+        args[n] = (t7_arg){ &sh, i, g_seed ^ (0xC2B2AE35u * (uint32_t)(i + 1)) };
+        th[n] = (HANDLE)_beginthreadex(NULL, 0, t7_and_setter, &args[n], 0, NULL); n++;
+    }
+    args[n] = (t7_arg){ &sh, 0, g_seed };
+    th[n] = (HANDLE)_beginthreadex(NULL, 0, t7_and_waiter, &args[n], 0, NULL); n++;
+    args[n] = (t7_arg){ &sh, 0, g_seed ^ 0x27D4EB2Fu };
+    HANDLE noise = (HANDLE)_beginthreadex(NULL, 0, t7_noise, &args[n], 0, NULL);
+
+    DWORD wr = WaitForMultipleObjects((DWORD)n, th, TRUE, 120000);
+    if (wr == WAIT_TIMEOUT) fail(name, "threads never finished (hard hang)");
+    InterlockedExchange(&sh.stop, 1);
+    WaitForSingleObject(noise, INFINITE);
+    for (int i = 0; i < n; i++) CloseHandle(th[i]);
+    CloseHandle(noise);
+
+    long total = 0;
+    for (int i = 0; i < T7_PAIRS; i++) {
+        total += sh.got[i];
+        if (sh.got[i] != T7_ROUNDS) fail(name, "pair %d counted %ld rounds, expected %d", i, (long)sh.got[i], T7_ROUNDS);
+    }
+    if (sh.and_got != T7_ROUNDS) fail(name, "AND waiter counted %ld rounds, expected %d", (long)sh.and_got, T7_ROUNDS);
+
+    uint32_t out = guest_alloc(8);
+    rc = call2((int64_t(*)(ppu_context*))sys_event_flag_get, &ctx, sh.flag_id, out);
+    uint64_t pat = 0; for (int k = 0; k < 8; k++) pat = (pat << 8) | g_guest_mem[out + k];
+    const uint64_t handshake = ((1ull << T7_PAIRS) - 1) | (((1ull << T7_PAIRS) - 1) << 32) | (0xFull << 48);
+    if (rc != CELL_OK || (pat & handshake))
+        fail(name, "left-over handshake bits: pattern=0x%016llX rc=0x%08X", (unsigned long long)pat, (unsigned)rc);
+    call1((int64_t(*)(ppu_context*))sys_event_flag_destroy, &ctx, sh.flag_id);
+
+    int ok = (g_fail_count == before);
+    printf("[%s] pairs=%d rounds=%ld and_rounds=%ld final=0x%016llX -> %s\n",
+           name, T7_PAIRS, total, (long)sh.and_got, (unsigned long long)pat, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
     s_ms_base = GetTickCount64() - 1;
@@ -1453,11 +1624,12 @@ int main(int argc, char** argv)
     int rc4 = test4_event_queue();
     int rc5 = test5_rwlock_ownership();
     int rc6 = test6_recursive_mutex();
+    int rc7 = test7_event_flags();
 
     ULONGLONG total_ms = now_ms() - t_start;
     printf("=== total wall time: %llums ===\n", (unsigned long long)total_ms);
 
-    int failed = rc1a || rc1 || rc2 || rc3 || rc4 || rc5 || rc6 || (g_fail_count != 0);
+    int failed = rc1a || rc1 || rc2 || rc3 || rc4 || rc5 || rc6 || rc7 || (g_fail_count != 0);
     printf("=== RESULT: %s (fail_count=%ld) ===\n", failed ? "FAIL" : "PASS", (long)g_fail_count);
     return failed ? 1 : 0;
 }
