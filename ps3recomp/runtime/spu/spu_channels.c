@@ -1965,8 +1965,35 @@ static void spu_dec_wait_stat(uint32_t channel, void* ra)
     }
 }
 #endif
+#if defined(__APPLE__) && !defined(SPU_RDCH_LEAN_OLD)
+/* SPU_RDCH_LEAN (Apple, 12-05): MFC read channels (RdTagStat, RdTagMask, RdListStallStat, RdAtomicStat) straight
+ * from spu_rdch: mfc_channel_read() never uses its engine argument, so the mfc_for() lookup in spu_rdch_impl
+ * (hot-block check, or a slot claim on a context's first channel op) and the diagnostic statics are skipped.
+ * Same value, same side effect (RdListStallStat clears). Mac lean profile: mfc_for from rdch ~0.4 %, spu_rdch
+ * 0.9 % of all samples. Off with SPU_CHHIST, SPU_POLLTRACE, SPU_DEC_WAIT_STATS, [LANEPROF].
+ * SPU_RDCH_LEAN=0 old path (read at first rdch), SPU_RDCH_LEAN_PHASE=0|1 (PS3_AB phase parity).
+ * -DSPU_RDCH_LEAN_OLD = not built. */
+static int s_rdch_lean_on = -1, s_rdch_lean_phase = -1, s_rdch_lean_cur = -1;
+static __attribute__((noinline, cold)) void spu_rdch_lean_init(void)
+{
+    const char* e = getenv("SPU_RDCH_LEAN");
+    const char* p = getenv("SPU_RDCH_LEAN_PHASE");
+    const int diag = getenv("SPU_CHHIST") || getenv("SPU_POLLTRACE");
+    s_rdch_lean_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+    s_rdch_lean_on = (e && *e == '0') || diag ? 0 : 1;
+    s_rdch_lean_cur = (s_rdch_lean_phase < 0 || (g_ab_phase & 1) == s_rdch_lean_phase) ? s_rdch_lean_on : 0;
+    fprintf(stderr, "[spu] lean MFC channel reads (SPU_RDCH_LEAN): %s%s\n",
+            s_rdch_lean_on ? "on" : diag ? "off (SPU_CHHIST / SPU_POLLTRACE)" : "off (SPU_RDCH_LEAN=0)",
+            s_rdch_lean_on && s_rdch_lean_phase >= 0 ? (s_rdch_lean_phase ? " in odd PS3_AB phases" : " in even PS3_AB phases") : "");
+}
+#endif
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
+#if defined(__APPLE__) && !defined(SPU_RDCH_LEAN_OLD)
+    if (__builtin_expect(s_rdch_lean_cur < 0, 0)) spu_rdch_lean_init();
+    if (s_rdch_lean_cur > 0 && s_dws == 0 && !SPU_LP_ANY() && channel_is_mfc(channel))
+        return spu_make_preferred_u32(mfc_channel_read((mfc_engine*)0, ctx, channel));
+#endif
     uint64_t t0 = spu_lp_begin();
 #if defined(__APPLE__)
     if (__builtin_expect(s_dws != 0, 0)) {
@@ -4907,5 +4934,8 @@ void spu_cpu_trims_ab_phase(int phase)
 #endif
 #if defined(__APPLE__) && !defined(SPU_CMD_LEAN_OLD)
     if (s_cmd_lean_on > 0 && s_cmd_lean_phase >= 0) s_cmd_lean_cur = (phase & 1) == s_cmd_lean_phase ? s_cmd_lean_on : 0;
+#endif
+#if defined(__APPLE__) && !defined(SPU_RDCH_LEAN_OLD)
+    if (s_rdch_lean_on > 0 && s_rdch_lean_phase >= 0) s_rdch_lean_cur = (phase & 1) == s_rdch_lean_phase ? s_rdch_lean_on : 0;
 #endif
 }
