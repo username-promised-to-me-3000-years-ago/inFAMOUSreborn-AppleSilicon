@@ -278,6 +278,13 @@ Four helpers worked in parallel (user's OK to use more usage). Notes in
   (`README.md`): D3D12 `TXF_ALPHA` (alpha in the BIASED expand; `TXF_ALPHA=0` = old HLSL byte
   for byte), Win32 event flag timed wait re-check, Win32 event queue receive re-check (two
   places). All apply cleanly to HEAD. Not compiled (no Windows here).
+- **Lifted SPU code, round 2** (690f754 `SPU_HOP_STEPS`, on; 3d9cbbb `spu_merge.py --hotl`):
+  a local hop sets steps to 1 instead of steps++ (only "nonzero" is ever tested);
+  each merged function keeps its hot block pointer (no TSD read after each call).
+  Notes: `$WORK_DIR/notes/codegen.md`. Mac in-run, both halves: +1.42 ± 0.58.
+  iPad in-run, both halves (build-ios with `--hotl`): +1.03 ± 0.06 and +0.64 ± 0.05,
+  so **+0.84 fps (+1.6%)**, exact (`runs/20261205-030454-ipad-r2a`, `-031401-ipad-r2b`).
+  Installed on the iPhone (not launched). `--hotl` to become the default.
 - **New tool:** `$WORK_DIR/tools/ios_ab_apps.sh "<tag>|<app>[|VAR=val ...]" ...`: iPad A/B of two
   builds; installs each side's .app before its 330 s run.
 
