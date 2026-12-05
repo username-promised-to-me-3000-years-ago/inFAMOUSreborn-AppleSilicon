@@ -2391,6 +2391,7 @@ typedef struct {
     u32   stencil_ref;
     u8    arena;                /* draw: vb_off/ib_off are in s_eng_arena, not the stage */
     u8    clear_stencil;
+    u16   umask;                /* draw: fragment units with a texture or a sampler (ENC_UNIT_MASK) */
     EngUnits u;
     float clear_rgba[4];
     u32   clear_flags;
@@ -2437,7 +2438,7 @@ static int s_eng_fcb_valid;
 static u32 s_eng_fcb_off, s_eng_fcb_bytes;
 
 /* What the bind_* calls have accumulated for the next draw. */
-static EngRecord s_eng_pending;
+static EngRecord s_eng_pending = { .umask = 0xFFFFu };   /* all units visited until the first bind */
 static void eng_rec_units_forget(void);
 
 /* ---- encoder thread (Apple port) ------------------------------------------
@@ -4639,6 +4640,15 @@ static EngSw s_sw_fcb      = { "FCB_DEDUP", -2, -1 };
 static EngSw s_sw_tex_same = { "ENC_TEX_SAME", -2, -1 };
 static EngSw s_sw_vb_base  = { "ENC_VB_BASE", -2, -1 };
 static EngSw s_sw_rec_units = { "REC_UNITS", -2, -1 };
+/* ENC_UNIT_MASK (RSX trim 7): a draw's fragment unit loop visits only the
+ * units the record uses (a texture or a sampler; EngRecord.umask, set by
+ * eng_bind_textures) and the units this encoder has left at something other
+ * than (null texture, default sampler). Every other unit resolves to exactly
+ * that pair with no side effect (handle 0 notes no read), so the loop would
+ * set nothing there. ENC_UNIT_MASK=0: all 16 units every time (old);
+ * ENC_UNIT_MASK_PHASE=0|1; ENC_UNIT_MASK_VERIFY=1 (or ENC_VERIFY=1) resolves the
+ * skipped units too and logs "N checked, M differ" (M must be 0). */
+static EngSw s_sw_umask = { "ENC_UNIT_MASK", -2, -1 };
 static int eng_vb_base_ok(void);
 
 /* REC_UNITS (RSX trim 6): a draw record was a copy of the whole pending
@@ -4867,14 +4877,16 @@ static void eng_bind_textures(void* user, const u32* textures,
 {
     (void)user;
     EngUnits* pu = &s_eng_pending.u;
-    u32 diff = 0;
+    u32 diff = 0, used = 0;
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
         const u32 t = ((mask >> u) & 1u) ? textures[u] : 0;
         const int sl = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u]) : -1;
         diff |= (pu->tex[u] ^ t) | (u32)(pu->samp[u] ^ sl);
+        used |= (u32)(t != 0 || sl >= 0) << u;
         pu->tex[u]  = t;
         pu->samp[u] = sl;
     }
+    s_eng_pending.umask = (u16)used;
     if (diff) s_eng_units_dirty = 1;
 }
 
@@ -5068,6 +5080,8 @@ typedef struct {
     const void* vsamp[RSX_BE_MAX_VERTEX_TEXTURES];
     const EngRecord* last;      /* ENC_TEX_SAME: the last record whose units were set */
     int tex_same, vb_base;      /* the switches, fixed for the whole encoder */
+    int umask_on, umask_verify; /* ENC_UNIT_MASK, fixed for the whole encoder */
+    u32 fnd;                    /* ENC_UNIT_MASK: fragment units not at (null texture, default sampler) */
 } EngEncState;
 
 /* ENC_TEX_SAME (RSX trim 3): the record's units (tex, samp, vtex, vsamp,
@@ -5114,6 +5128,11 @@ static void eng_enc_state_reset(EngEncState* st)
     st->cull = st->wind = -1;
     st->tex_same = eng_sw(&s_sw_tex_same, 1);
     st->vb_base  = eng_sw(&s_sw_vb_base, 1) && eng_vb_base_ok();
+    st->umask_on = eng_sw(&s_sw_umask, 1);
+    static int uv = -1;
+    if (uv < 0) { const char* e = getenv("ENC_UNIT_MASK_VERIFY"); uv = (e && *e) ? *e != '0' : 0; }
+    st->umask_verify = uv || eng_enc_verify_on();
+    st->fnd = (1u << RSX_BE_MAX_TEXTURES) - 1u;   /* nothing bound yet */
 }
 
 /* eng_obj_enc without ARC traffic, for eng_encode_draw. */
@@ -5218,6 +5237,42 @@ static void eng_encode_draw(__unsafe_unretained id<MTLRenderCommandEncoder> enc,
     const EngUnits* lu = st->last ? eng_rec_u(st->last) : NULL;
     if (!st->tex_same || !lu ||
         (lu != ru && memcmp(lu, ru, sizeof *ru) != 0)) {
+    if (st->umask_on) {
+        const void* const np = (__bridge const void*)s_null_tex;
+        const void* const dp = (__bridge const void*)s_default_sampler;
+        u32 m = (u32)r->umask | st->fnd, nd = 0;
+        if (__builtin_expect(st->umask_verify, 0)) {
+            static u64 n, bad;
+            int d = 0;
+            for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+                if ((m >> u) & 1u) continue;
+                const void* tp = eng_obj_enc_raw(ru->tex[u]);
+                if (!tp) tp = np;
+                const void* sp = (__bridge const void*)(ru->samp[u] >= 0 ? s_eng_samp[ru->samp[u]].samp
+                                                                         : s_default_sampler);
+                d |= st->ftex[u] != tp || st->fsamp[u] != sp;
+            }
+            eng_enc_verify_note("ENC_UNIT_MASK", &n, &bad, d);
+        }
+        while (m) {
+            const u32 u = (u32)__builtin_ctz(m);
+            m &= m - 1u;
+            const void* tp = eng_obj_enc_raw(ru->tex[u]);
+            if (!tp) tp = np;
+            if (st->ftex[u] != tp) {
+                [enc setFragmentTexture:(__bridge id<MTLTexture>)tp atIndex:(NSUInteger)u];
+                st->ftex[u] = tp;
+            }
+            __unsafe_unretained id<MTLSamplerState> sm =
+                ru->samp[u] >= 0 ? s_eng_samp[ru->samp[u]].samp : s_default_sampler;
+            const void* sp = (__bridge const void*)sm;
+            if (st->fsamp[u] != sp) {
+                [enc setFragmentSamplerState:sm atIndex:(NSUInteger)u]; st->fsamp[u] = sp;
+            }
+            nd |= (u32)(tp != np || sp != dp) << u;
+        }
+        st->fnd = nd;
+    } else
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
         const void* tp = eng_obj_enc_raw(ru->tex[u]);
         if (!tp) tp = (__bridge const void*)s_null_tex;
