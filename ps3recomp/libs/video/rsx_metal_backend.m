@@ -4053,6 +4053,7 @@ typedef struct {
     void*  fn;       /* CFBridgingRetain'd id<MTLFunction>, or NULL (failed) */
     float  tr_ms, msl_ms;
     u8     stage, state, cached, pad;
+    pthread_t owner; /* the worker while BUSY (QoS override when the frame clock waits) */
 } la_entry;
 enum { LA_QUEUED, LA_BUSY, LA_READY, LA_DEAD };
 #define LA_CAP   16384u
@@ -4060,7 +4061,7 @@ enum { LA_QUEUED, LA_BUSY, LA_READY, LA_DEAD };
 static la_entry*       s_la;
 static u32*            s_la_idx;      /* entry + 1, 0 = empty slot */
 static u32             s_la_n, s_la_next, s_la_threads, s_la_full;
-static int             s_la_on, s_la_verify, s_la_keep_msl, s_la_started;
+static int             s_la_on, s_la_verify, s_la_keep_msl, s_la_started, s_la_boost;
 static pthread_mutex_t s_la_lk = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  s_la_work = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t  s_la_done = PTHREAD_COND_INITIALIZER;
@@ -4121,6 +4122,7 @@ static void* la_worker(void* arg)
         }
         la_entry* e = &s_la[s_la_next++];
         e->state = LA_BUSY;
+        e->owner = pthread_self();
         const char* hlsl = e->hlsl;          /* stays while BUSY */
         const int stage = e->stage;
         pthread_mutex_unlock(&s_la_lk);
@@ -4201,6 +4203,11 @@ static int la_start(void)
     s_la_verify = v && *v == '1';
     const char* d = getenv("PS3RECOMP_METAL_SHADER_DUMP");
     s_la_keep_msl = s_la_verify || (d && *d);
+    /* MSL_LA_BOOST=0: the frame clock waits on a worker at the worker's own
+     * QoS (old). On: a waiter above user-initiated (iOS RSX thread, user-
+     * interactive) lends its QoS to that worker until it is done. */
+    const char* bo = getenv("MSL_LA_BOOST");
+    s_la_boost = !(bo && *bo == '0');
     const char* t = getenv("MSL_LOOKAHEAD_THREADS");
     /* default: 4 workers with 8+ CPUs (Mac, iPad: frame-clock waits ~halve
      * vs 2 on the Mac), 2 on a 6-core phone (the game's own threads) */
@@ -4335,7 +4342,13 @@ static int la_take(const char* hlsl, u64 h, int stage, const char* what, id<MTLF
     }
     if (e->state == LA_BUSY) {
         const double t0 = cst_now_ms();
+        pthread_override_t ov = NULL;
+        if (s_la_boost) {
+            const qos_class_t q = qos_class_self();
+            if (q > QOS_CLASS_USER_INITIATED) ov = pthread_override_qos_class_start_np(e->owner, q, 0);
+        }
         while (e->state == LA_BUSY) pthread_cond_wait(&s_la_done, &s_la_lk);
+        if (ov) pthread_override_qos_class_end_np(ov);
         tw = cst_now_ms() - t0;
         s_la_waited++;
         s_la_wait_ms += tw;
