@@ -560,7 +560,8 @@ if(PORT_ENABLE_SPU)
         if(APPLE)
             option(PORT_SPU_MERGE "Apple: region-merged twins of the lifted SPU job modules (spu_merge.py)" ON)
             # test: extra spu_merge.py arguments, e.g. "--no-chains" (loop regions only; chains are the default),
-            # "--ewb" (early write-back, spu_ewb.py), "--ewb-verify" (the same, removed write-backs checked)
+            # "--ewb" (early write-back, spu_ewb.py), "--ewb-verify" (the same, removed write-backs checked),
+            # "--shuf1" (shufb of one register twice as one TBL, spu_shufb1 in spu_helpers_vec.h)
             set(PORT_SPU_MERGE_ARGS "" CACHE STRING "Apple test: extra spu_merge.py arguments (e.g. --no-chains)")
             if(PORT_SPU_MERGE)
                 find_package(Python3 COMPONENTS Interpreter REQUIRED)

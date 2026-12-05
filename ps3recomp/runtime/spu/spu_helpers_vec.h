@@ -623,6 +623,14 @@ static inline uint8x16_t spu__w_shufb(uint8x16_t A, uint8x16_t B, uint8x16_t C) 
     static const uint8_t lutb[16] = {0,0,0,0, 0,0,0,0, 0,0,0,0, 0xFF,0xFF,0x80,0x80};
     return vorrq_u8(r, vqtbl1q_u8(vld1q_u8(lutb), vshrq_n_u8(C, 4)));
 }
+/* shufb with both sources the same register (spu_merge.py --shuf1): the 32-byte table is A twice, so index bit 4
+ * does not matter and one TBL on A does it ((C ^ 3) & 0x8F; 0x80.. stays out of range = 0 as before). Same result as
+ * spu__w_shufb(A, A, C) for every control byte (tests/test_spu_shufb1.c), without the register pair for TBL2. */
+static inline uint8x16_t spu__w_shufb1(uint8x16_t A, uint8x16_t C) {
+    const uint8x16_t idx = vandq_u8(veorq_u8(C, vdupq_n_u8(0x03)), vdupq_n_u8(0x8F));
+    static const uint8_t lutb[16] = {0,0,0,0, 0,0,0,0, 0,0,0,0, 0xFF,0xFF,0x80,0x80};
+    return vorrq_u8(vqtbl1q_u8(A, idx), vqtbl1q_u8(vld1q_u8(lutb), vshrq_n_u8(C, 4)));
+}
 static inline uint8x16_t spu__w_qby(uint8x16_t A, const uint8_t* ctl) { return vqtbl1q_u8(A, vld1q_u8(ctl)); }
 static inline uint8x16_t spu__w_rotqbyi(uint8x16_t A, int sh)  { return spu__w_qby(A, spu__t_rot[sh & 0x0F]); }
 static inline uint8x16_t spu__w_shlqbyi(uint8x16_t A, int sh)  { sh &= 0x1F; return sh >= 16 ? vdupq_n_u8(0) : spu__w_qby(A, spu__t_shl[sh]); }
@@ -681,6 +689,7 @@ static inline uint8x16_t spu__w_fsmbi(int32_t imm) {   /* constant-folds: imm is
     return vld1q_u8(r);
 }
 #define spu_shufb(x, y, z)   SPU__VR(spu__w_shufb(SPU__BA(x), SPU__BA(y), SPU__BA(z)))
+#define spu_shufb1(x, z)     SPU__VR(spu__w_shufb1(SPU__BA(x), SPU__BA(z)))
 #define spu_rotqbyi(x, i)    SPU__VR(spu__w_rotqbyi(SPU__BA(x), (i)))
 #define spu_shlqbyi(x, i)    SPU__VR(spu__w_shlqbyi(SPU__BA(x), (i)))
 #define spu_rotqmbyi(x, i)   SPU__VR(spu__w_rotqmbyi(SPU__BA(x), (i)))
@@ -750,4 +759,9 @@ static inline float32x4_t spu__w_fnms(float32x4_t a, float32x4_t b, float32x4_t 
 #endif /* SPU__VECARGS */
 
 #endif /* __SSE4_1__ or arm64 NEON */
+
+/* spu_merge.py --shuf1 output on any other build: plain shufb with the register twice */
+#ifndef spu_shufb1
+#define spu_shufb1(x, z) spu_shufb((x), (x), (z))
+#endif
 #endif /* SPU_HELPERS_VEC_H */
