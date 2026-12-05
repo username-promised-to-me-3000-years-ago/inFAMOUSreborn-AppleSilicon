@@ -4945,6 +4945,7 @@ void spu_cpu_trims_ab_phase(int phase)
 {
     (void)phase;
 #if defined(__APPLE__)
+    { extern void spu_hop_steps_ab_phase(int); spu_hop_steps_ab_phase(phase); }   /* spu_drain.c: SPU_HOP_STEPS_PHASE */
     if (s_hopk_on == 1 && s_hopk_phase >= 0) __atomic_store_n(&g_spu_hopk, (phase & 1) == s_hopk_phase ? 1 : 0, __ATOMIC_RELAXED);
 #endif
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(SPU_DP_FPCR_OLD)

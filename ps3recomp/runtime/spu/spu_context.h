@@ -1045,7 +1045,7 @@ SPU_GATE int g_spu_dtail = -1;   /* -1 = not initialised (spu_drain.c), 0 off, 1
  * Every writer of those globals calls spu_hop_gate_sync() (spu_drain.c) after its write. Starts at 3 (all slow).
  * Windows: not compiled. -DSPU_NO_HOP_GATE (lifted SPU sources) = the old tests. */
 #if defined(__APPLE__)
-SPU_GATE int g_spu_hop_gate = 3;
+SPU_GATE int g_spu_hop_gate = 3;   /* bit 2 (4): SPU_HOP_STEPS off (spu_hop_local) -- not a slow-path bit */
 void spu_hop_gate_sync(void);
 #  if defined(__clang__) && !defined(SPU_NO_HOP_GATE) && !defined(SPU_TLC_OUTLINE)
 #    define SPU_HOP_GATE 1
@@ -1093,12 +1093,24 @@ static inline __attribute__((always_inline)) void spu_tlc_fast(spu_context* ctx)
  * pc note): the code jumps to the target's copy in the same function with its registers still in locals.
  * 0 = the old transfer runs (trampoline). The targets are never LS 0, so the job-end check cannot fire here. */
 #if defined(SPU_HOP_GATE)
+/* SPU_HOP_STEPS (Apple, 12-05 round 2): ctx->steps is read only as "any hop since the fresh run?" (the LS-0
+ * job-end test: spu_tlc*, spu_drain) and printed by raw-SPU / worker logs (not job code). The steps++ of a local
+ * hop (load, add, store: a store-to-load chain through every hop; Mac lean profile ~0.3 % of the samples of the
+ * top merged functions -- the ~3.5 % RMW there is host_depth, not steps) becomes "set to 1 if 0": the same answer for that test, no store. Only the printed count
+ * of a merged job differs. g_spu_hop_gate bit 2 (value 4) set = the old steps++ (SPU_HOP_STEPS=0,
+ * SPU_HOP_STEPS_PHASE=0|1, spu_drain.c); the gate word is loaded here anyway. -DSPU_HOP_STEPS_OLD = not built. */
 static inline __attribute__((always_inline)) int spu_hop_local(spu_context* ctx, uint32_t pc)
 {
-    if (__builtin_expect(!(g_spu_hop_gate & 1), 1) &&
+    const int g = g_spu_hop_gate;
+    if (__builtin_expect(!(g & 1), 1) &&
         !(ctx->int_enable && (ctx->event_status & ctx->event_mask))) {
         ctx->pc = pc;
+#if defined(SPU_HOP_STEPS_OLD) || defined(SPU_HOP_RECENT)
         spu_tlc_fast(ctx);
+#else
+        if (__builtin_expect(g & 4, 0)) spu_tlc_fast(ctx);
+        else if (__builtin_expect(ctx->steps == 0, 0)) ctx->steps = 1;   /* pc != 0: no job-end test here */
+#endif
         SPU_PCH_NOTE(ctx);
         return 1;
     }

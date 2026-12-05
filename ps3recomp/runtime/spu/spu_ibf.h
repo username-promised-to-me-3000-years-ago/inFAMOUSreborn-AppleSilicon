@@ -26,7 +26,7 @@ static inline int spu_ibf_pc_ok(uint32_t pc)
 /* Apple: g_spu_hop_gate == 0 <=> g_spu_ibf > 0, g_spu_dtail > 0, !g_spu_tlc_slow, !g_yz_lockstep_on and no
  * stack-reset entries (spu_context.h). With no stack-reset entries spu_tlc's cold call cannot happen. */
 #  define SPU_IBF_TLC(ctx, fn) spu_tlc_fast(ctx)
-#  define SPU_IBF_GATE() __builtin_expect(g_spu_hop_gate == 0, 1)
+#  define SPU_IBF_GATE() __builtin_expect((g_spu_hop_gate & 3) == 0, 1)   /* bit 2: SPU_HOP_STEPS only */
 #else
 #  define SPU_IBF_TLC(ctx, fn) spu_tlc((ctx), (fn))
 #  define SPU_IBF_GATE() \

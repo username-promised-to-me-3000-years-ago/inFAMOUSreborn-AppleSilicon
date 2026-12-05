@@ -224,6 +224,7 @@ void spu_ls0_job_end(spu_context* ctx)
  * Init-time only. */
 #include <stdatomic.h>
 extern int g_spu_ibf;   /* spu_ibf.h (defined via spu_channels.c) */
+static int s_hop_steps_on = -1, s_hop_steps_phase = -1, s_hop_steps_cur = 1;
 void spu_hop_gate_sync(void)
 {
     static atomic_flag s_lock = ATOMIC_FLAG_INIT;
@@ -231,10 +232,25 @@ void spu_hop_gate_sync(void)
     int g = 0;
     if (!(g_spu_dtail > 0 && g_spu_tlc_slow == 0 && g_yz_lockstep_on == 0 && g_spu_stack_reset_n == 0)) g |= 1;
     if (!(g_spu_ibf > 0)) g |= 2;
+    {   /* SPU_HOP_STEPS (spu_hop_local): bit 2 = the old steps++ per local hop */
+        static int s_hs = -1;
+        if (s_hs < 0) {
+            const char* e = getenv("SPU_HOP_STEPS");
+            const char* ph = getenv("SPU_HOP_STEPS_PHASE");
+            const char* ab = getenv("PS3_AB");
+            s_hs = (e && *e == '0') ? 0 : 1;
+            if (s_hs && ph && (*ph == '0' || *ph == '1') && ab && *ab && *ab != '0') s_hop_steps_phase = *ph - '0';
+            s_hop_steps_cur = s_hop_steps_phase >= 0 ? 0 : s_hs;
+            s_hop_steps_on = s_hs;
+            fprintf(stderr, "[spu] local hop steps: %s (SPU_HOP_STEPS=0 old steps++, SPU_HOP_STEPS_PHASE=0|1)\n",
+                    !s_hs ? "OLD (steps++)" : s_hop_steps_phase >= 0 ? (s_hop_steps_phase ? "lean in odd PS3_AB phases" : "lean in even PS3_AB phases") : "LEAN");
+        }
+        if (!s_hop_steps_cur) g |= 4;
+    }
     __atomic_store_n(&g_spu_hop_gate, g, __ATOMIC_RELEASE);
     atomic_flag_clear_explicit(&s_lock, memory_order_release);
     static int s_logged;
-    if (g == 0 && !s_logged) { s_logged = 1; fprintf(stderr, "[spu] Apple one-word hop gate: open\n"); }
+    if ((g & 3) == 0 && !s_logged) { s_logged = 1; fprintf(stderr, "[spu] Apple one-word hop gate: open\n"); }
 }
 #endif
 
@@ -771,3 +787,14 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 #  define g_spu_trampoline_fn (SPU_HOT.tramp)
 #endif
 }
+
+#if defined(__APPLE__)
+/* SPU_HOP_STEPS_PHASE: PS3_AB phase change (spu_cpu_trims_ab_phase) */
+void spu_hop_steps_ab_phase(int phase)
+{
+    if (s_hop_steps_on > 0 && s_hop_steps_phase >= 0) {
+        s_hop_steps_cur = (phase & 1) == s_hop_steps_phase;
+        spu_hop_gate_sync();
+    }
+}
+#endif
