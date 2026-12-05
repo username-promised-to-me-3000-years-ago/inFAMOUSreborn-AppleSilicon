@@ -1190,9 +1190,13 @@ static void hle_sys_spu_image_import(ppu_context* ctx)
  */
 #define SPINLOCK_BE1  0x01000000u          /* be32(1) */
 
-static inline volatile long* spin_word(uint32_t ea)
+/* LONG, not long: the guest word is 4 bytes. LONG is 32-bit on every host (win32_compat.h); a POSIX LP64
+ * `long` made every exchange an 8-byte RMW that zeroed the next guest word and saw a nonzero neighbour as
+ * "held" (a lock that never frees); on arm64 an 8-byte atomic at a 4-aligned address can also fault.
+ * On Windows LONG is long, so nothing changes there. */
+static inline volatile LONG* spin_word(uint32_t ea)
 {
-    return (volatile long*)(vm_base + ea);
+    return (volatile LONG*)(vm_base + ea);
 }
 
 /* Test-and-set, not compare-and-swap: writing "locked" over an already-locked
@@ -1200,7 +1204,7 @@ static inline volatile long* spin_word(uint32_t ea)
  * Exchange is the one RMW the POSIX shim in win32_compat.h already provides. */
 static inline int spin_try(uint32_t ea)
 {
-    return _InterlockedExchange(spin_word(ea), (long)SPINLOCK_BE1) == 0;
+    return _InterlockedExchange(spin_word(ea), (LONG)SPINLOCK_BE1) == 0;
 }
 
 static void sys_spinlock_initialize(ppu_context* ctx)
