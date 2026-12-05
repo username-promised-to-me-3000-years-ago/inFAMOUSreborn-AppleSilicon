@@ -2089,6 +2089,74 @@ static u32 gcm_fifo_scan_ahead(void (*word)(void* user, u32 method, u32 arg),
 }
 #endif
 
+#if defined(__APPLE__)
+/* GCM_ENG_FAST switch state (file scope: WALK_LEAN below tests it) and the per-block body. */
+static int s_ef = -1, s_ef_lean = 0;
+static void gcm_ef_init(void)
+{
+    const char* e = getenv("GCM_ENG_FAST");
+    s_ef = rsx_draw_engine_enabled() && !rsx_live_draw_enabled() && !(e && *e == '0') &&
+           !getenv("GCM_SUBCH7") && !getenv("GCM_OBJDBG") && !getenv("GCM_SUBCH_GATE") &&
+           !getenv("GCM_VAL_WATCH") && !getenv("RSX_LIVE_FEED_DBG");
+    /* gcm_state_word for the pure-assignment methods; GCM_ENG_FAST=1 = always rsx_process_method */
+    s_ef_lean = s_ef && !(e && *e == '1') && !getenv("RSX_MHIST") && !getenv("RSX_TRACE") &&
+                !getenv("IMM_MTRACE") && !getenv("TCONST_DBG") && !getenv("SEQ_DBG");
+    fprintf(stderr, "[GCM] engine method fast path %s%s (GCM_ENG_FAST=0 off, 1 = no inline state words)%c",
+            s_ef ? "ON" : "off", s_ef_lean ? " + inline state words" : "", 10);
+}
+/* One subchannel-0 method block (type 0 incrementing / 2 non-incrementing), args = its data words. */
+static inline void gcm_eng_block(u32 type, u32 method, u32 count, const u8* const args)
+{
+    extern u32 g_rsx_last_reference;
+    const int lean = s_ef_lean;
+    /* plain register words stored inline (rsx_dispatch_word); NULL = engine call */
+    rsx_dispatch* const dsp = rsx_draw_engine_word_dsp();
+    for (u32 i = 0; i < count; i++) {
+        const u32 m = (type == 0) ? method + 4u * i : method;
+        const u32 d = gcm_read_be32_direct(args + 4u * i);
+        if (dsp) rsx_dispatch_word(dsp, m, d);
+        else rsx_draw_engine_method(m, d);
+        if (lean && (gcm_state_word(&s_state, m, d) || gcm_draw_word(&s_state, m, d))) continue;
+        rsx_process_method(&s_state, m, d);
+        if (m == 0x50) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);
+        else if (m == 0x1800) {
+            const u32 idx = (d & 0xFFFFFFu) / 16u;
+            { static int rn = 0; if ((rn < 6 && rn++ < 6)) printf("[GET_REPORT] type=%u idx=%u%c", d >> 24, idx, 10); }
+            if (idx < CELL_GCM_MAX_REPORT_COUNT) {
+                s_report_data[idx].timestamp = get_timestamp_ns();
+                s_report_data[idx].value = (d >> 24) == 1u ? 0xFFFFu : 0u;
+            }
+        }
+    }
+}
+
+/* WALK_LEAN (Apple, default on): a plain method block header goes straight to the GCM_ENG_FAST block
+ * body above, ahead of the walker's chain of header tests. "Plain" = type 0 or 2, subchannel 0, count
+ * > 0, low two bits clear (not CALL; RET has count 0), the whole block in the header's 1 MB IO page,
+ * the first method outside the constant-upload range 0x1EFC..0x1F7C and not a NV406E semaphore
+ * (0x64/0x68/0x6C). For such a block every earlier test of the walker fails (flip words, JUMP, CALL,
+ * RET, the constant fast path, the semaphores), TCONST_FIFO is unset, and GCM_ENG_FAST takes it with
+ * args at header EA + 4: the same call. Read, trace ring, budget and get advance are unchanged.
+ * Taken only after GCM_ENG_FAST's own first decision (s_ef > 0). WALK_LEAN=0 = old chain,
+ * WALK_LEAN_PHASE=0|1 only in A/B phases of that parity, WALK_LEAN_VERIFY=1 checks the args EA against
+ * gcm_io2ea of the first argument for every block it takes ("N checked, M differ"). */
+static int s_wl_on = -1, s_wl_phase = -1, s_wl_verify = 0;
+extern volatile int g_ab_phase;
+static unsigned long long s_wl_checked, s_wl_bad;
+static void gcm_walk_lean_init(void)
+{
+    const char* e = getenv("WALK_LEAN");
+    const char* ph = getenv("WALK_LEAN_PHASE");
+    const char* v = getenv("WALK_LEAN_VERIFY");
+    s_wl_on = !(e && *e == '0') && !getenv("TCONST_FIFO");
+    s_wl_phase = (ph && (*ph == '0' || *ph == '1')) ? *ph - '0' : -1;
+    s_wl_verify = v && *v == '1';
+    fprintf(stderr, "[GCM] plain method headers straight to the engine block %s%s%s (WALK_LEAN=0 off)%c",
+            s_wl_on ? "on" : "off", s_wl_phase >= 0 ? (s_wl_phase ? ", odd A/B phases" : ", even A/B phases") : "",
+            s_wl_verify ? ", verify" : "", 10);
+}
+#endif
+
 static void gcm_rsx_process_fifo_unlocked(void)
 {
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
@@ -2258,6 +2326,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
         s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
         s_tr_w[s_tr_i % GCM_TRACE_N] = w;
         s_tr_i++;
+#if defined(__APPLE__)
+        if (__builtin_expect(s_wl_on < 0, 0)) gcm_walk_lean_init();
+        if ((w & 0xA000E003u) == 0 && s_wl_on && s_ef > 0 && (s_wl_phase < 0 || (g_ab_phase & 1) == s_wl_phase)) {
+            const u32 count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu;
+            const u32 io1 = s_fifo_getoff + 4u * count;
+            if (count && (s_fifo_getoff >> 20) == (io1 >> 20) &&
+                method - 0x1EFCu >= 0x84u && method - 0x64u > 8u) {
+                extern uint8_t* vm_base;
+                if (__builtin_expect(s_wl_verify, 0)) {
+                    s_wl_checked++;
+                    if (gcm_io2ea(s_fifo_getoff + 4u) != ea + 4u) s_wl_bad++;
+                    if ((s_wl_checked & 0xFFFFFull) == 0)
+                        fprintf(stderr, "[GCM] WALK_LEAN_VERIFY: %llu checked, %llu differ%c", s_wl_checked, s_wl_bad, 10);
+                }
+                gcm_eng_block(w >> 29, method, count, vm_base + ea + 4u);
+                s_fifo_getoff += 4u + count * 4u;
+                continue;
+            }
+        }
+#endif
         u32 type = w >> 29;
 
         if ((w & 0xFFFFFF00u) == GCM_FLIP_NOTE) {   /* v62: flip position marker (no-op for the RSX) */
@@ -2601,43 +2689,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * off -- the engine feed, rsx_process_method, the SET_REFERENCE fence push, the GET_REPORT
              * answer, in that order -- with one IO lookup per block (whole block in one 1 MB IO page, as
              * GCM_GEN_FAST requires) and direct reads. Off with any switch that watches single words. */
-            { static int ef = -1, lean = 0;
-              if (__builtin_expect(ef < 0, 0)) {
-                  const char* e = getenv("GCM_ENG_FAST");
-                  ef = rsx_draw_engine_enabled() && !rsx_live_draw_enabled() && !(e && *e == '0') &&
-                       !getenv("GCM_SUBCH7") && !getenv("GCM_OBJDBG") && !getenv("GCM_SUBCH_GATE") &&
-                       !getenv("GCM_VAL_WATCH") && !getenv("RSX_LIVE_FEED_DBG");
-                  /* gcm_state_word for the pure-assignment methods; GCM_ENG_FAST=1 = always rsx_process_method */
-                  lean = ef && !(e && *e == '1') && !getenv("RSX_MHIST") && !getenv("RSX_TRACE") &&
-                         !getenv("IMM_MTRACE") && !getenv("TCONST_DBG") && !getenv("SEQ_DBG");
-                  fprintf(stderr, "[GCM] engine method fast path %s%s (GCM_ENG_FAST=0 off, 1 = no inline state words)%c",
-                          ef ? "ON" : "off", lean ? " + inline state words" : "", 10);
-              }
-              if (ef && subch == 0 && count) {
+            { if (__builtin_expect(s_ef < 0, 0)) gcm_ef_init();
+              if (s_ef && subch == 0 && count) {
                   const u32 io0 = s_fifo_getoff + 4u, io1 = s_fifo_getoff + 4u * count;
                   const u32 ea0 = gcm_io2ea(io0);
                   if (ea0 && (io0 >> 20) == (io1 >> 20)) {
                       extern uint8_t* vm_base;
-                      const u8* const args = vm_base + ea0;
-                      /* plain register words stored inline (rsx_dispatch_word); NULL = engine call */
-                      rsx_dispatch* const dsp = rsx_draw_engine_word_dsp();
-                      for (u32 i = 0; i < count; i++) {
-                          const u32 m = (type == 0) ? method + 4u * i : method;
-                          const u32 d = gcm_read_be32_direct(args + 4u * i);
-                          if (dsp) rsx_dispatch_word(dsp, m, d);
-                          else rsx_draw_engine_method(m, d);
-                          if (lean && (gcm_state_word(&s_state, m, d) || gcm_draw_word(&s_state, m, d))) continue;
-                          rsx_process_method(&s_state, m, d);
-                          if (m == 0x50) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);
-                          else if (m == 0x1800) {
-                              const u32 idx = (d & 0xFFFFFFu) / 16u;
-                              { static int rn = 0; if ((rn < 6 && rn++ < 6)) printf("[GET_REPORT] type=%u idx=%u%c", d >> 24, idx, 10); }
-                              if (idx < CELL_GCM_MAX_REPORT_COUNT) {
-                                  s_report_data[idx].timestamp = get_timestamp_ns();
-                                  s_report_data[idx].value = (d >> 24) == 1u ? 0xFFFFu : 0u;
-                              }
-                          }
-                      }
+                      gcm_eng_block(type, method, count, vm_base + ea0);
                       s_fifo_getoff += 4u + count * 4u;
                       continue;
                   }
