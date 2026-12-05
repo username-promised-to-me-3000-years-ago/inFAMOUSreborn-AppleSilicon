@@ -1528,6 +1528,128 @@ static int channel_is_mfc(uint32_t ch)
 static void spu_wrch_impl(spu_context* ctx, uint32_t channel, u128 value);
 /* v96a [LANEPROF]: MFC_Cmd = DMA or atomic line op; everything else = other wrch. */
 static int s_wrch_fast = -1;   /* v98f wrch fast path */
+#if defined(__APPLE__) && !defined(SPU_CMD_LEAN_OLD)
+/* SPU_CMD_LEAN (Apple, 12-05): MFC_Cmd (plain GET/PUT/barrier) and MFC_WrTagUpdate straight from spu_wrch, not through
+ * spu_lp_begin -> spu_wrch_impl (0x550 frame, SPU_CHHIST static, jump table) -> spu_mfc_atomic -> mfc_channel_write
+ * -> mfc_submit -> mfc_do_transfer. Mac lean profile: that chain was ~3.5 % of all samples (spu_wrch_impl 1.16,
+ * mfc_submit 0.89, mfc_do_transfer self 1.3 minus the copy, spu_wrch 0.38) for ~7M DMAs/s. The lean body is
+ * mfc_submit's v102 fast path (dma_fast) with every probe off: the repeat breaker on the hot block, tag in progress,
+ * barrier = complete, mfc_do_transfer_fast, tag complete unless the list stalled it. Anything else -> old path
+ * (atomics, lists, dma_fast off, SPU_FTL line, FIOSREQ, barrier-sync watch, the YDKJ and wws-batch probes, a 256th
+ * repeat that halts, the first 1024 PM DMAs so mfc_submit's [spurs-pm] log counter passes its cap). Off with
+ * SPU_CHHIST, SPU_TAGPROBE, SPU_DMA_REPEAT_LIMIT, SPU_DMA_REPEAT_PM, [LANEPROF].
+ * SPU_CMD_LEAN=0 old path (read at first wrch), SPU_CMD_LEAN_PHASE=0|1 (PS3_AB phase parity),
+ * SPU_CMD_LEAN_VERIFY=1: old path, but checks tag state, repeat breaker, tag status and the tag event bit against the
+ * lean result ("[spu] SPU_CMD_LEAN_VERIFY: N checked, M differ"). -DSPU_CMD_LEAN_OLD = not built. */
+static int s_cmd_lean_on = -1, s_cmd_lean_phase = -1;
+static int s_cmd_lean_cur;               /* in use: 0 off, 1 lean, 2 verify */
+static unsigned s_cmd_lean_pmwarm;       /* PM DMAs left to the old path ([spurs-pm] log counter) */
+static unsigned long long s_cmdl_chk, s_cmdl_diff;
+static void spu_cmd_lean_init(void)
+{
+    const char* e = getenv("SPU_CMD_LEAN");
+    const char* p = getenv("SPU_CMD_LEAN_PHASE");
+    const char* v = getenv("SPU_CMD_LEAN_VERIFY");
+    const int diag = getenv("SPU_CHHIST") || getenv("SPU_TAGPROBE") || getenv("SPU_DMA_REPEAT_LIMIT") || getenv("SPU_DMA_REPEAT_PM");
+    s_cmd_lean_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+    s_cmd_lean_on = (e && *e == '0') || diag ? 0 : (v && *v == '1') ? 2 : 1;
+    s_cmd_lean_cur = (s_cmd_lean_phase < 0 || (g_ab_phase & 1) == s_cmd_lean_phase) ? s_cmd_lean_on : 0;
+    fprintf(stderr, "[spu] lean MFC_Cmd / WrTagUpdate path (SPU_CMD_LEAN): %s%s%s\n",
+            s_cmd_lean_on ? "on" : diag ? "off (a DMA/channel diagnostic is set)" : "off (SPU_CMD_LEAN=0)",
+            s_cmd_lean_on == 2 ? ", verify" : "",
+            s_cmd_lean_on && s_cmd_lean_phase >= 0 ? (s_cmd_lean_phase ? " in odd PS3_AB phases" : " in even PS3_AB phases") : "");
+}
+/* The lean result without changing anything: 1 = lean applies (outputs filled), 0 = old path. */
+typedef struct spu_cmdl_pred {
+    mfc_engine* mfc;
+    uint32_t lsa, size, bit, tc;          /* tc: tag_completed after */
+    uint64_t ea;
+    uint32_t rep_ea, rep_lsa, rep_n; const void* rep_ctx;
+    int barrier;
+} spu_cmdl_pred;
+static inline __attribute__((always_inline)) int spu_cmd_lean_pred(spu_context* ctx, uint32_t cmd, spu_hot_tls* h, spu_cmdl_pred* o)
+{
+    extern volatile uint32_t g_ftl_line;
+    extern int g_fiosreq_on;
+    extern uint32_t g_barrier_sync_watch;
+    if (cmd == MFC_GETLLAR_CMD || cmd == MFC_PUTLLC_CMD || cmd == MFC_PUTLLUC_CMD || cmd == MFC_PUTQLLUC_CMD ||
+        mfc_is_list(cmd) || !spu_dma_fast_now() || g_ftl_line + 1u > 1u || g_fiosreq_on || g_barrier_sync_watch)
+        return 0;
+    const uint32_t lsa = ctx->mfc_lsa;
+    const uint64_t ea = ((uint64_t)ctx->mfc_eah << 32) | ctx->mfc_eal;
+    if (lsa == 0xA00u && (uint32_t)ea == 0x30023680u) return 0;             /* YDKJ_CRI_CHAIN check */
+    if (ctx->image_id == 2 && lsa == 0xC00u && cmd == 0x40u) return 0;      /* wws-batch probe */
+    if (ctx->policy_mode) {
+        if (__builtin_expect(__atomic_load_n(&s_cmd_lean_pmwarm, __ATOMIC_RELAXED) < 1024u, 0)) {
+            __atomic_add_fetch(&s_cmd_lean_pmwarm, 1u, __ATOMIC_RELAXED);
+            return 0;
+        }
+        o->rep_ea = h->rep_ea; o->rep_lsa = h->rep_lsa; o->rep_ctx = h->rep_ctx; o->rep_n = 0;
+    } else if ((uint32_t)ea == h->rep_ea && lsa == h->rep_lsa && h->rep_ctx == (const void*)ctx) {
+        if (h->rep_n + 1u >= 256u) return 0;                                /* the breaker halts: old path */
+        o->rep_ea = h->rep_ea; o->rep_lsa = h->rep_lsa; o->rep_ctx = h->rep_ctx; o->rep_n = h->rep_n + 1u;
+    } else {
+        o->rep_ea = (uint32_t)ea; o->rep_lsa = lsa; o->rep_ctx = (const void*)ctx; o->rep_n = 0;
+    }
+    mfc_engine* const mfc = mfc_for(ctx);
+    const uint32_t bit = 1u << (ctx->mfc_tag & 0x1F);
+    o->mfc = mfc; o->lsa = lsa; o->ea = ea; o->size = ctx->mfc_size; o->bit = bit;
+    o->barrier = cmd == MFC_BARRIER_CMD || cmd == MFC_EIEIO_CMD || cmd == MFC_SYNC_CMD;
+    o->tc = (o->barrier || !(ctx->list_stall_mask & bit)) ? (mfc->tag_completed | bit) : (mfc->tag_completed & ~bit);
+    return 1;
+}
+static void spu_cmd_lean_count(int differ, uint32_t channel, uint32_t v, uint32_t want, uint32_t got)
+{
+    const unsigned long long n = __atomic_add_fetch(&s_cmdl_chk, 1, __ATOMIC_RELAXED);
+    if (differ) {
+        const unsigned long long d = __atomic_add_fetch(&s_cmdl_diff, 1, __ATOMIC_RELAXED);
+        if (d <= 8) fprintf(stderr, "[spu] SPU_CMD_LEAN_VERIFY differ: ch %u val 0x%X want 0x%X got 0x%X\n", channel, v, want, got);
+    }
+    if ((n & ((1ull << 22) - 1)) == 0)
+        fprintf(stderr, "[spu] SPU_CMD_LEAN_VERIFY: %llu checked, %llu differ\n", n, __atomic_load_n(&s_cmdl_diff, __ATOMIC_RELAXED));
+}
+static void spu_wrch_impl(spu_context* ctx, uint32_t channel, u128 value);
+/* 1 = done here; 0 = take the old path (nothing changed). */
+static inline __attribute__((always_inline)) int spu_cmd_lean(spu_context* ctx, uint32_t channel, u128 value)
+{
+    const uint32_t v = value._u32[0];
+    if (channel == MFC_WrTagUpdate) {
+        if (s_cmd_lean_cur == 2) {
+            const uint32_t ev0 = ctx->event_status;
+            spu_wrch_impl(ctx, channel, value);
+            const uint32_t want = mfc_for(ctx)->tag_completed & ctx->mfc_tag_mask;
+            const uint32_t ev1 = (ev0 | ((v != 0 && (ctx->event_mask & 0x1u)) ? 1u : 0u)) & 1u;
+            spu_cmd_lean_count(ctx->mfc_tag_status != want || (ctx->event_status & 1u) != ev1, channel, v,
+                               want | ev1 << 31, ctx->mfc_tag_status | (ctx->event_status & 1u) << 31);
+            return 1;
+        }
+        ctx->mfc_tag_status = mfc_for(ctx)->tag_completed & ctx->mfc_tag_mask;   /* mfc_tag_wait: every mode */
+        if (v != 0 && (ctx->event_mask & 0x1u)) {
+            ctx->event_status |= 0x1u;
+            spu_ch_wake(ctx);
+        }
+        return 1;
+    }
+    spu_hot_tls* const h = &SPU_HOT;
+    spu_cmdl_pred o;
+    if (!spu_cmd_lean_pred(ctx, v, h, &o)) return 0;
+    if (s_cmd_lean_cur == 2) {
+        spu_wrch_impl(ctx, channel, value);
+        const int d = o.mfc->tag_completed != o.tc || h->rep_n != o.rep_n || h->rep_ea != o.rep_ea ||
+                      h->rep_lsa != o.rep_lsa || h->rep_ctx != o.rep_ctx;
+        spu_cmd_lean_count(d, channel, v, o.tc, o.mfc->tag_completed);
+        return 1;
+    }
+    h->rep_ea = o.rep_ea; h->rep_lsa = o.rep_lsa; h->rep_n = o.rep_n; h->rep_ctx = o.rep_ctx;
+    if (!o.barrier) {
+        o.mfc->tag_completed &= ~o.bit;
+        (void)mfc_do_transfer_fast(ctx, o.lsa, o.ea, o.size, v);
+        if (ctx->list_stall_mask & o.bit) return 1;
+    }
+    o.mfc->tag_completed |= o.bit;
+    return 1;
+}
+#endif
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
     /* v98f wrch fast path: MFC_LSA/EAH/EAL/Size/TagID and MFC_WrTagMask are plain stores into the
@@ -1540,7 +1662,15 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
         s_wrch_fast = (e && *e == '0') || getenv("SPU_CHHIST") ? 0 : 1;
         g_spu_wrch_fast_pub = s_wrch_fast;   /* v182b: gate of the inline copy in spu_context.h */
         fprintf(stderr, "[SPU] v98f wrch fast path for MFC parameter channels: %s (SPU_WRCH_FAST=0 off)\n", s_wrch_fast ? "ON" : "OFF");
+#if defined(__APPLE__) && !defined(SPU_CMD_LEAN_OLD)
+        spu_cmd_lean_init();
+#endif
     }
+#if defined(__APPLE__) && !defined(SPU_CMD_LEAN_OLD)
+    if ((channel == MFC_Cmd || channel == MFC_WrTagUpdate) && s_cmd_lean_cur && !SPU_LP_ANY() &&
+        spu_cmd_lean(ctx, channel, value))
+        return;
+#endif
     if (channel - MFC_LSA <= (uint32_t)(MFC_WrTagMask - MFC_LSA) && channel != MFC_Cmd && s_wrch_fast) {
         extern volatile int g_ab_mask;
         if (!(g_ab_mask & 1)) {
@@ -4774,5 +4904,8 @@ void spu_cpu_trims_ab_phase(int phase)
 #endif
 #if defined(__APPLE__)
     if (s_dep_gate > 0 && s_dep_gate_phase >= 0 && s_dep_on >= 0) g_dep_on_pub = (phase & 1) == s_dep_gate_phase ? s_dep_on : -1;
+#endif
+#if defined(__APPLE__) && !defined(SPU_CMD_LEAN_OLD)
+    if (s_cmd_lean_on > 0 && s_cmd_lean_phase >= 0) s_cmd_lean_cur = (phase & 1) == s_cmd_lean_phase ? s_cmd_lean_on : 0;
 #endif
 }
