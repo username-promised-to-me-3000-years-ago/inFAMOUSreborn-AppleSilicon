@@ -3780,8 +3780,9 @@ static void mc_key(const char* hlsl, int stage, char* path, size_t pn, u64* h2, 
              (unsigned long long)h1);
 }
 
-/* 1 and the MSL in s_mc_buf when this program's translation is on disk. */
-static int mc_get(const char* hlsl, int stage)
+/* 1 and the MSL in buf when this program's translation is on disk. Any
+ * thread (MSL_LOOKAHEAD workers pass their own buffer). */
+static int mc_read(const char* hlsl, int stage, char* buf, size_t cap)
 {
     char path[1200];
     u64 h2; u32 len;
@@ -3792,11 +3793,17 @@ static int mc_get(const char* hlsl, int stage)
     char head[64];
     int ok = fgets(head, sizeof head, f) && sscanf(head, "//mc %u %llx", &flen, &fh2) == 2 &&
              flen == len && fh2 == h2;
-    size_t n = ok ? fread(s_mc_buf, 1, sizeof s_mc_buf - 1, f) : 0;
+    size_t n = ok ? fread(buf, 1, cap - 1, f) : 0;
     fclose(f);
-    if (!ok || n == 0 || n >= sizeof s_mc_buf - 1) return 0;
-    s_mc_buf[n] = 0;
+    if (!ok || n == 0 || n >= cap - 1) return 0;
+    buf[n] = 0;
     return 1;
+}
+
+/* 1 and the MSL in s_mc_buf when this program's translation is on disk. */
+static int mc_get(const char* hlsl, int stage)
+{
+    return mc_read(hlsl, stage, s_mc_buf, sizeof s_mc_buf);
 }
 
 static void mc_put(const char* hlsl, int stage, const char* msl)
@@ -3804,7 +3811,9 @@ static void mc_put(const char* hlsl, int stage, const char* msl)
     char path[1200], tmp[1300];
     u64 h2; u32 len;
     mc_key(hlsl, stage, path, sizeof path, &h2, &len);
-    snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
+    /* The thread in the name too: lookahead workers write in parallel. */
+    snprintf(tmp, sizeof tmp, "%s.%d.%llx.tmp", path, (int)getpid(),
+             (unsigned long long)(uintptr_t)pthread_self());
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
     fprintf(f, "//mc %u %llx\n", len, (unsigned long long)h2);
@@ -4026,6 +4035,312 @@ static void pw_start(void)
     }
 }
 
+/* MSL_LOOKAHEAD (Apple; engine side in rsx_draw_engine.c, FIFO scan in
+ * cellGcmSys.c). On a pipeline miss the engine walks the FIFO between GET
+ * and PUT, predicts the programs the next draws bind and hands their HLSL
+ * here. MSL_LOOKAHEAD_THREADS (1-8; default 4 with 8+ CPUs, else 2) workers at user-initiated
+ * QoS translate (or read the MSL cache) and compile each one to its main0
+ * function. eng_function takes a worker's function only for the same HLSL
+ * text and stage (strcmp), so the output is the same as compiling it on the
+ * frame clock. A program still queued is compiled there as before; one a
+ * worker has started is waited for. A wrong guess costs only worker time.
+ * MSL_LOOKAHEAD_VERIFY=1 (test): translate again on the frame clock and
+ * compare the MSL; must log 0 differ. Logs [lookahead]. */
+typedef struct {
+    u64    h;        /* fnv1a64 of the HLSL, as eng_function */
+    char*  hlsl;     /* malloc'd; freed when the entry is done with */
+    char*  msl;      /* kept for VERIFY / SHADER_DUMP only */
+    void*  fn;       /* CFBridgingRetain'd id<MTLFunction>, or NULL (failed) */
+    float  tr_ms, msl_ms;
+    u8     stage, state, cached, pad;
+} la_entry;
+enum { LA_QUEUED, LA_BUSY, LA_READY, LA_DEAD };
+#define LA_CAP   16384u
+#define LA_SLOTS 32768u
+static la_entry*       s_la;
+static u32*            s_la_idx;      /* entry + 1, 0 = empty slot */
+static u32             s_la_n, s_la_next, s_la_threads, s_la_full;
+static int             s_la_on, s_la_verify, s_la_keep_msl;
+static pthread_mutex_t s_la_lk = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_la_work = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  s_la_done = PTHREAD_COND_INITIALIZER;
+static unsigned        s_la_used, s_la_waited, s_la_early, s_la_failed, s_la_built;
+static unsigned        s_la_vchecked, s_la_vdiffer;
+static double          s_la_wait_ms, s_la_tr_ms, s_la_msl_ms, s_la_wait_max;
+
+static void la_log(const char* why)
+{
+    /* Caller holds s_la_lk. */
+    unsigned pend = 0, ready = 0;
+    for (u32 i = 0; i < s_la_n; i++) {
+        if (s_la[i].state == LA_QUEUED || s_la[i].state == LA_BUSY) pend++;
+        else if (s_la[i].state == LA_READY) ready++;
+    }
+    fprintf(stderr, "[lookahead] %s: %u queued, %u built (%u failed), worker translate %.0f ms, "
+            "msl %.0f ms; used %u (waited %u, %.0f ms, max %.1f), not started %u, "
+            "pending %u, unused %u%s",
+            why, s_la_n, s_la_built, s_la_failed, s_la_tr_ms, s_la_msl_ms, s_la_used,
+            s_la_waited, s_la_wait_ms, s_la_wait_max, s_la_early, pend, ready,
+            s_la_full ? ", table full" : "");
+    if (s_la_verify) fprintf(stderr, "; verify %u checked, %u differ", s_la_vchecked, s_la_vdiffer);
+    fputc('\n', stderr);
+}
+
+/* The live entry of this program, or NULL. Caller holds s_la_lk. */
+static la_entry* la_find(const char* hlsl, u64 h, int stage)
+{
+    if (!s_la_idx) return NULL;
+    for (u32 s = (u32)(h ^ (h >> 29)) & (LA_SLOTS - 1u), k = 0; k < LA_SLOTS; k++, s = (s + 1u) & (LA_SLOTS - 1u)) {
+        const u32 v = s_la_idx[s];
+        if (!v) return NULL;
+        la_entry* e = &s_la[v - 1u];
+        if (e->h == h && e->stage == (u8)stage && e->state != LA_DEAD && e->hlsl && !strcmp(e->hlsl, hlsl))
+            return e;
+    }
+    return NULL;
+}
+
+static void* la_worker(void* arg)
+{
+    (void)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    pthread_setname_np("msl-lookahead");
+    const size_t cap = sizeof s_msl;
+    char* msl = (char*)malloc(cap);
+    char log[2048];
+    if (!msl) return NULL;
+    for (;;) {
+        pthread_mutex_lock(&s_la_lk);
+        for (;;) {
+            while (s_la_next < s_la_n && s_la[s_la_next].state != LA_QUEUED) s_la_next++;
+            if (s_la_next < s_la_n) break;
+            pthread_cond_wait(&s_la_work, &s_la_lk);
+        }
+        la_entry* e = &s_la[s_la_next++];
+        e->state = LA_BUSY;
+        const char* hlsl = e->hlsl;          /* stays while BUSY */
+        const int stage = e->stage;
+        pthread_mutex_unlock(&s_la_lk);
+        @autoreleasepool {
+            double t0 = cst_now_ms();
+            int cached = s_mc_on > 0 && !s_mc_verify && mc_read(hlsl, stage, msl, cap);
+            int tr = 0;
+            if (!cached) {
+                tr = rsx_hlsl_to_msl(hlsl, stage, msl, (u32)cap, log, sizeof log);
+                if (tr == 0 && s_mc_on > 0) mc_put(hlsl, stage, msl);
+            }
+            const double t1 = cst_now_ms();
+            id<MTLFunction> fn = nil;
+            if (tr == 0) {
+                const int frag = stage == RSX_SHADER_STAGE_FRAGMENT;
+                id<MTLLibrary> lib = pw_take(msl, frag);
+                if (!lib) {
+                    NSError* err = nil;
+                    lib = [s_dev newLibraryWithSource:guest_msl_source(msl)
+                                              options:guest_compile_options(frag)
+                                                error:&err];
+                }
+                if (lib) fn = [lib newFunctionWithName:@"main0"];
+            }
+            const double t2 = cst_now_ms();
+            char* keep = (tr == 0 && s_la_keep_msl) ? strdup(msl) : NULL;
+            pthread_mutex_lock(&s_la_lk);
+            e->tr_ms = (float)(t1 - t0);
+            e->msl_ms = (float)(t2 - t1);
+            e->cached = (u8)cached;
+            s_la_tr_ms += t1 - t0;
+            s_la_msl_ms += t2 - t1;
+            e->fn = fn ? (void*)CFBridgingRetain(fn) : NULL;
+            e->msl = keep;
+            if (fn) s_la_built++; else s_la_failed++;
+            e->state = LA_READY;
+            pthread_cond_broadcast(&s_la_done);
+            pthread_mutex_unlock(&s_la_lk);
+        }
+    }
+}
+
+/* Frame thread, the first time the engine hands over a program. */
+static int la_start(void)
+{
+    static int started;
+    if (started) return s_la_on;
+    started = 1;
+    s_la = (la_entry*)calloc(LA_CAP, sizeof *s_la);
+    s_la_idx = (u32*)calloc(LA_SLOTS, sizeof *s_la_idx);
+    if (!s_la || !s_la_idx || !s_dev || !rsx_hlsl_to_msl_available()) {
+        fprintf(stderr, "[lookahead] backend: off (no translator or memory)\n");
+        return 0;
+    }
+    /* Settle every lazy static the workers read: glslang's process init
+     * (a plain bool in the translator), the compile options, the cache. */
+    (void)rsx_hlsl_to_msl("float4 main() : SV_Target { return 0; }", RSX_SHADER_STAGE_FRAGMENT,
+                          s_msl, sizeof s_msl, s_log, sizeof s_log);
+    (void)guest_compile_options(0);
+    (void)guest_compile_options(1);
+    (void)mc_on();
+    const char* v = getenv("MSL_LOOKAHEAD_VERIFY");
+    s_la_verify = v && *v == '1';
+    const char* d = getenv("PS3RECOMP_METAL_SHADER_DUMP");
+    s_la_keep_msl = s_la_verify || (d && *d);
+    const char* t = getenv("MSL_LOOKAHEAD_THREADS");
+    /* default: 4 workers with 8+ CPUs (Mac, iPad: frame-clock waits ~halve
+     * vs 2 on the Mac), 2 on a 6-core phone (the game's own threads) */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    s_la_threads = (t && *t) ? (u32)atoi(t) : (ncpu >= 8 ? 4u : 2u);
+    if (s_la_threads < 1) s_la_threads = 1;
+    if (s_la_threads > 8) s_la_threads = 8;
+    u32 ok = 0;
+    for (u32 i = 0; i < s_la_threads; i++) {
+        pthread_t th;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &a, la_worker, NULL) == 0) ok++;
+        pthread_attr_destroy(&a);
+    }
+    s_la_on = ok > 0;
+    fprintf(stderr, "[lookahead] backend: %u workers%s\n", ok, s_la_verify ? " (verify)" : "");
+    return s_la_on;
+}
+
+static int eng_func_known(u64 h)
+{
+    for (u32 i = 0; i < s_eng_func_count; i++)
+        if (s_eng_func[i].hash == h) return 1;
+    return 0;
+}
+
+/* 1 when the frame clock would still have to make one of the two. */
+static int eng_shader_missing(void* user, const char* vs_hlsl, const char* ps_hlsl)
+{
+    (void)user;
+    const char* src[2] = { vs_hlsl, ps_hlsl };
+    const int st[2] = { RSX_SHADER_STAGE_VERTEX, RSX_SHADER_STAGE_FRAGMENT };
+    for (int k = 0; k < 2; k++) {
+        if (!src[k]) continue;
+        const u64 h = fnv1a64(src[k], (u32)strlen(src[k]), 1469598103934665603ull);
+        if (eng_func_known(h)) continue;
+        if (!s_la_on) return 1;
+        pthread_mutex_lock(&s_la_lk);
+        const int live = la_find(src[k], h, st[k]) != NULL;
+        pthread_mutex_unlock(&s_la_lk);
+        if (!live) return 1;
+    }
+    return 0;
+}
+
+static void eng_shader_prefetch(void* user, const char* vs_hlsl, const char* ps_hlsl)
+{
+    (void)user;
+    if (!la_start()) return;
+    const char* src[2] = { vs_hlsl, ps_hlsl };
+    const int st[2] = { RSX_SHADER_STAGE_VERTEX, RSX_SHADER_STAGE_FRAGMENT };
+    int added = 0;
+    for (int k = 0; k < 2; k++) {
+        if (!src[k]) continue;
+        const u32 len = (u32)strlen(src[k]);
+        const u64 h = fnv1a64(src[k], len, 1469598103934665603ull);
+        if (eng_func_known(h)) continue;
+        pthread_mutex_lock(&s_la_lk);
+        if (!la_find(src[k], h, st[k])) {
+            if (s_la_n >= LA_CAP) {
+                if (!s_la_full) { s_la_full = 1; la_log("table full, no more lookahead"); }
+            } else {
+                char* c = (char*)malloc(len + 1u);
+                if (c) {
+                    memcpy(c, src[k], len + 1u);
+                    la_entry* e = &s_la[s_la_n];
+                    memset(e, 0, sizeof *e);
+                    e->h = h; e->hlsl = c; e->stage = (u8)st[k]; e->state = LA_QUEUED;
+                    u32 s = (u32)(h ^ (h >> 29)) & (LA_SLOTS - 1u);
+                    while (s_la_idx[s]) s = (s + 1u) & (LA_SLOTS - 1u);
+                    s_la_idx[s] = ++s_la_n;
+                    added++;
+                }
+            }
+        }
+        pthread_mutex_unlock(&s_la_lk);
+    }
+    if (added) {
+        pthread_mutex_lock(&s_la_lk);
+        pthread_cond_broadcast(&s_la_work);
+        pthread_mutex_unlock(&s_la_lk);
+    }
+}
+
+/* eng_function's lookahead step: 1 and *out when a worker made this
+ * program, 0 to make it here as before (not queued, not started yet, or the
+ * worker's translate or compile failed: eng_function repeats it and logs
+ * why). */
+static int la_take(const char* hlsl, u64 h, int stage, const char* what, id<MTLFunction>* out)
+{
+    if (!s_la_on) return 0;
+    double tw = 0.0;
+    pthread_mutex_lock(&s_la_lk);
+    la_entry* e = la_find(hlsl, h, stage);
+    if (!e) { pthread_mutex_unlock(&s_la_lk); return 0; }
+    if (e->state == LA_QUEUED) {
+        e->state = LA_DEAD;          /* no worker has it: make it here */
+        free(e->hlsl); e->hlsl = NULL;
+        s_la_early++;
+        const unsigned all = s_la_used + s_la_early;
+        if (all == 1 || all % 50 == 0) la_log("use");
+        pthread_mutex_unlock(&s_la_lk);
+        return 0;
+    }
+    if (e->state == LA_BUSY) {
+        const double t0 = cst_now_ms();
+        while (e->state == LA_BUSY) pthread_cond_wait(&s_la_done, &s_la_lk);
+        tw = cst_now_ms() - t0;
+        s_la_waited++;
+        s_la_wait_ms += tw;
+        if (tw > s_la_wait_max) s_la_wait_max = tw;
+    }
+    id<MTLFunction> fn = e->fn ? (id<MTLFunction>)CFBridgingRelease(e->fn) : nil;
+    e->fn = NULL;
+    char* msl = e->msl;
+    e->msl = NULL;
+    const int cached = e->cached;
+    e->state = LA_DEAD;
+    free(e->hlsl); e->hlsl = NULL;
+    if (!fn) { pthread_mutex_unlock(&s_la_lk); free(msl); return 0; }
+    s_la_used++;
+    const unsigned all = s_la_used + s_la_early;
+    const int log = all == 1 || all % 50 == 0;
+    pthread_mutex_unlock(&s_la_lk);
+
+    /* Frame-clock time: only the wait (COMPILE_STATS msl bucket). */
+    if (tw > 0.0 && cst_on()) cst_add(1, cst_now_ms() - tw, what);
+    if (s_mc_on > 0) { if (cached) s_mc_hit++; else s_mc_miss++; mc_log(); }
+    char name[64];
+    snprintf(name, sizeof name, "%s_%016llx.hlsl", what, (unsigned long long)h);
+    dump_shader(name, hlsl);
+    if (msl) {
+        snprintf(name, sizeof name, "%s_%016llx.msl", what, (unsigned long long)h);
+        dump_shader(name, msl);
+    }
+    if (s_la_verify) {
+        const int tr = rsx_hlsl_to_msl(hlsl, stage, s_msl, sizeof s_msl, s_log, sizeof s_log);
+        pthread_mutex_lock(&s_la_lk);
+        s_la_vchecked++;
+        if (tr != 0 || !msl || strcmp(msl, s_msl)) {
+            s_la_vdiffer++;
+            fprintf(stderr, "[lookahead] verify %s %016llx: worker MSL differs\n", what,
+                    (unsigned long long)h);
+        }
+        pthread_mutex_unlock(&s_la_lk);
+    }
+    free(msl);
+    if (log) {
+        pthread_mutex_lock(&s_la_lk);
+        la_log("use");
+        pthread_mutex_unlock(&s_la_lk);
+    }
+    *out = fn;
+    return 1;
+}
+
 static id<MTLFunction> eng_function(const char* hlsl, int stage,
                                     const char* what)
 {
@@ -4035,6 +4350,12 @@ static id<MTLFunction> eng_function(const char* hlsl, int stage,
     if (s_eng_func_count >= ENG_MAX_FUNCS) return nil;
 
     id<MTLFunction> fn = nil;
+    if (la_take(hlsl, hash, stage, what, &fn)) {
+        s_eng_func[s_eng_func_count].hash = hash;
+        s_eng_func[s_eng_func_count].fn   = fn;
+        s_eng_func_count++;
+        return fn;
+    }
     char name[64];
     snprintf(name, sizeof name, "%s_%016llx.hlsl", what, (unsigned long long)hash);
     dump_shader(name, hlsl);
@@ -6073,6 +6394,8 @@ static const rsx_draw_backend s_engine_backend = {
     .arena_create         = eng_arena_create,
     .arena_retire         = eng_arena_retire,
     .draw_arena           = eng_draw_arena,
+    .shader_missing       = eng_shader_missing,
+    .shader_prefetch      = eng_shader_prefetch,
 };
 
 /* ---- public API ---------------------------------------------------------- */
