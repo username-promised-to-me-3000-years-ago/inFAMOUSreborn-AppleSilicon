@@ -138,9 +138,16 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
       g_spu_in_lifted_raw_thread = 1;
       { static int ft = -1;
         if (ft < 0) { const char* e = getenv("SPU_FAST_TAIL"); ft = (e && *e && *e != '0') ? 1 : 0; }
-        g_spu_fast_tail = ft; }
+        g_spu_fast_tail = ft;
+#if defined(SPU_HOT_TLS)
+        SPU_HOT.fast_tail = ft;   /* PORT_SPU_FT_SLOT (Apple): the lifted copies read this one */
+#endif
+      }
       spu_run_with_halt(spu_indirect_branch, ctx);
       g_spu_fast_tail = 0;
+#if defined(SPU_HOT_TLS)
+      SPU_HOT.fast_tail = 0;
+#endif
       g_spu_in_lifted_raw_thread = 0; }
 
     /* What the SPU meant by stopping. The SPU-side sys_spu_thread_exit ABI

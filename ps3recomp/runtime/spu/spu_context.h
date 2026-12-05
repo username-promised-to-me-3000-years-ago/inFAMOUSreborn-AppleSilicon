@@ -815,6 +815,7 @@ typedef struct spu_ibf_memo_ent { const void* key; uint32_t pc; void (*fn)(spu_c
 typedef struct spu_hot_tls {
     void (*tramp)(spu_context*);
     int    irq_live_n;
+    int    fast_tail;              /* spu_lifted_thread.c g_spu_fast_tail, read here by the PORT_SPU_FT_SLOT copies */
     /* Fast thread-locals (12-03, NFS #13): the runtime's hottest per-thread values, read through spu_hot().
      * Mac profile: _tlv_get_addr was the top leaf, 6.35 % of all samples; these sites were ~55 % of it. */
     void*        mc_ctx;           /* spu_channels.c mfc_for: one-entry ctx -> MFC slot cache */

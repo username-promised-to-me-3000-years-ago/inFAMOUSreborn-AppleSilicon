@@ -593,6 +593,31 @@ if(PORT_ENABLE_SPU)
                 list(APPEND SPU_LIFTED ${_spu_rm})
                 message(STATUS "Lifted SPU:      + ${_spu_rm_n} region-merged twin(s) (PORT_SPU_MERGE=ON ${PORT_SPU_MERGE_ARGS})")
             endif()
+            # PORT_SPU_FT_SLOT (Apple, default ON): an rc twin whose spu_fasttail patch reads the thread-local
+            # g_spu_fast_tail in every SPU_FAST_XFER (a _tlv_get_addr call per lifted function; 14 % of the raw SPU
+            # thread on the Mac) is compiled from a copy (tools/spu_ft_slot.cmake, spu_recomp_rc_ft.c beside it,
+            # git-ignored) that reads the same flag from the SPU hot block. The runtime writes both
+            # (spu_lifted_thread.c). Start only; OFF = the patched rc file as before.
+            option(PORT_SPU_FT_SLOT "Apple: lifted SPU fast-tail flag from the SPU hot block, not a thread-local" ON)
+            if(PORT_SPU_FT_SLOT)
+                set(_spu_ft_n 0)
+                foreach(_f IN LISTS _spu_rc)
+                    file(STRINGS "${_f}" _ftl REGEX "^extern SPU_FT_TLS int g_spu_fast_tail;")
+                    if(_ftl)
+                        get_filename_component(_d "${_f}" DIRECTORY)
+                        set(_o "${_d}/spu_recomp_rc_ft.c")
+                        add_custom_command(OUTPUT "${_o}"
+                            COMMAND "${CMAKE_COMMAND}" "-DIN=${_f}" "-DOUT=${_o}"
+                                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/spu_ft_slot.cmake"
+                            DEPENDS "${_f}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/spu_ft_slot.cmake"
+                            COMMENT "spu_ft_slot ${_f}" VERBATIM)
+                        list(REMOVE_ITEM SPU_LIFTED "${_f}")
+                        list(APPEND SPU_LIFTED "${_o}")
+                        math(EXPR _spu_ft_n "${_spu_ft_n} + 1")
+                    endif()
+                endforeach()
+                message(STATUS "Lifted SPU:      ${_spu_ft_n} rc twin(s) read the fast-tail flag from the hot block (PORT_SPU_FT_SLOT=ON)")
+            endif()
         endif()
     endif()
     if(SPU_LIFTED)
