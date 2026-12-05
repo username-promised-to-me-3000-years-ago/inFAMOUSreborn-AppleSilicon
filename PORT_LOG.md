@@ -5,7 +5,7 @@ Read this first every session. Newest entry on top.
 ## Now
 
 - **Latest (12-05):** see entries "2026-12-05 (late morning)", "(morning)" and "(night)".
-  - Late morning: RSX trims round 5 (TC_DSP_VEC, DRAW_WORD_LEAN) iPad +1.1%, exact; WALK_LEAN opt-in.
+  - Late morning: RSX trims round 5 (TC_DSP_VEC, DRAW_WORD_LEAN) iPad +1.1%, exact; WALK_LEAN on for iOS/tvOS (+0.3%).
   - Morning: lean SPU write-back drops now default (iPad +2.9%, build vs build), wake trims (+0.4%),
     shader lookahead halves cold-start freezes on the iPad; `--hdl`, V242A_NAP / SERIAL rejected.
   - M5: 3D brightness fixed (`TXF_ALPHA`), grey ring fixed (`MRT_MASKS`).
@@ -196,7 +196,9 @@ Helper notes: `$WORK_DIR/notes/rsx5.md`. Mac measure: RSX thread CPU per flip
   - Effect **+0.49 fps (+1.1%)**, about 45-46 fps (iPad in a slower state today).
   - Runs `20261205-075506-ipad-rsx5a`, `20261205-080443-ipad-rsx5b`.
 - **iPad A/B of WALK_LEAN alone, pair 1:** A +0.02 ± 0.09, B -0.34 ± 0.19: effect +0.18 fps
-  (+0.4%), weak. Pair 2 (reversed order) running to decide the default.
+  (+0.4%), weak. Pair 2 (reversed order): B -0.16 ± 0.09, A +0.07 ± 0.09: effect +0.12 fps.
+  Both pairs up, mean +0.15 fps (+0.3%). Now default ON on iOS/tvOS, OFF on macOS (dedd78a).
+  Runs 20261205-081331-ipad-wla, 082329-ipad-wlb, 083331-ipad-wlb2, 084309-ipad-wla2.
 - New default build (36bf4ab, lean SPU drops, WALK_LEAN on) is on the iPad and the iPhone
   (iPhone not opened).
 
