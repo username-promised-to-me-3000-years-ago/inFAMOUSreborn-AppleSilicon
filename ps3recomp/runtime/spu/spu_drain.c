@@ -239,11 +239,12 @@ void spu_hop_gate_sync(void)
             const char* ph = getenv("SPU_HOP_STEPS_PHASE");
             const char* ab = getenv("PS3_AB");
             s_hs = (e && *e == '0') ? 0 : 1;
-            if (s_hs && ph && (*ph == '0' || *ph == '1') && ab && *ab && *ab != '0') s_hop_steps_phase = *ph - '0';
+            if (s_hs && ph && *ph >= '0' && *ph <= '5' && !ph[1] && ab && *ab && *ab != '0') s_hop_steps_phase = *ph - '0';
             s_hop_steps_cur = s_hop_steps_phase >= 0 ? 0 : s_hs;
             s_hop_steps_on = s_hs;
             fprintf(stderr, "[spu] local hop steps: %s (SPU_HOP_STEPS=0 old steps++, SPU_HOP_STEPS_PHASE=0|1)\n",
-                    !s_hs ? "OLD (steps++)" : s_hop_steps_phase >= 0 ? (s_hop_steps_phase ? "lean in odd PS3_AB phases" : "lean in even PS3_AB phases") : "LEAN");
+                    !s_hs ? "OLD (steps++)" : s_hop_steps_phase >= 0 ? "lean in PS3_AB phases with this bit (PHASE 0|1 bit 0, 2|3 bit 1, 4|5 bit 2)" : "LEAN");
+            if (s_hop_steps_phase >= 0) fprintf(stderr, "[spu] local hop steps: SPU_HOP_STEPS_PHASE=%d\n", s_hop_steps_phase);
         }
         if (!s_hop_steps_cur) g |= 4;
     }
@@ -793,7 +794,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 void spu_hop_steps_ab_phase(int phase)
 {
     if (s_hop_steps_on > 0 && s_hop_steps_phase >= 0) {
-        s_hop_steps_cur = (phase & 1) == s_hop_steps_phase;
+        s_hop_steps_cur = ((phase >> (s_hop_steps_phase >> 1)) & 1) == (s_hop_steps_phase & 1);
         spu_hop_gate_sync();
     }
 }

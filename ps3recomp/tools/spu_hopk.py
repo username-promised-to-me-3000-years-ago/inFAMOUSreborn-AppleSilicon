@@ -152,6 +152,40 @@ def process_hotl(src):
         if 'spu_rm_hotl.h' not in res: raise ValueError('hotl: no spu_xfk.h include')
     return res, dict(hotl_fns=nf, hotl_calls=nc)
 
+def process_hdl(src):
+    """spu_merge.py --hdl: lifted call brackets store host_depth from the function-entry value (spu_rm_hdl.h)"""
+    lines = src.split('\n'); out = []; i = 0; nf = nc = 0
+    while i < len(lines):
+        if FN.match(lines[i]):
+            j = i + 1
+            while lines[j] != '}': j += 1
+            body = lines[i + 1:j]
+            if any('ctx->host_depth++;' in l for l in body):
+                nf += 1
+                out.append(lines[i]); out.append('\tSPU_HD_DECL;')
+                for l in body:
+                    a, b = l.count('ctx->host_depth++;'), l.count('ctx->host_depth--;')
+                    # one bracket per line, ++ before --, no other host_depth use, no label inside it
+                    if a != b or a > 1 or l.count('host_depth') != a + b:
+                        raise ValueError('hdl: unexpected host_depth use: ' + l.strip()[:200])
+                    if a:
+                        if l.index('ctx->host_depth++;') > l.index('ctx->host_depth--;'): raise ValueError('hdl: -- before ++')
+                        mid = l[l.index('ctx->host_depth++;'):l.index('ctx->host_depth--;')]
+                        if re.search(r'\bloc_m\w+:', mid): raise ValueError('hdl: label inside a call bracket')
+                        nc += 1
+                        l = l.replace('ctx->host_depth++;', 'SPU_HD_IN(ctx);').replace('ctx->host_depth--;', 'SPU_HD_OUT(ctx);')
+                    out.append(l)
+            else:
+                out.append(lines[i]); out += body
+            out.append('}'); i = j + 1
+        else:
+            out.append(lines[i]); i += 1
+    res = '\n'.join(out)
+    if nf:
+        res = re.sub(r'^(#include "spu_xfk\.h"[^\n]*)$', r'\1\n#include "spu_rm_hdl.h"   /* spu_merge.py --hdl */', res, count=1, flags=re.M)
+        if 'spu_rm_hdl.h' not in res: raise ValueError('hdl: no spu_xfk.h include')
+    return res, dict(hdl_fns=nf, hdl_calls=nc)
+
 if __name__ == '__main__':
     tot = dict(hops=0, wb=0, moved=0, hops_changed=0)
     for p in [a for a in sys.argv[1:] if not a.startswith('--')]:

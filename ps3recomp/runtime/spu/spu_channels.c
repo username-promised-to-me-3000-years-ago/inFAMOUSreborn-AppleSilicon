@@ -55,6 +55,46 @@ static int s_hopk_on = 0, s_hopk_phase = -1;
 /* spu_rm_hotl.h (spu_merge.py --hotl): 0 = the old per-call hot block lookup until the init below */
 int g_spu_hotl = 0;
 static int s_hotl_on = 0, s_hotl_phase = -1;
+/* spu_rm_hdl.h (spu_merge.py --hdl): 0 = the old host_depth++/-- until the init below; 1 on, 2 verify */
+int g_spu_hdl = 0;
+static int s_hdl_on = 0, s_hdl_phase = -1;
+/* <NAME>_PHASE=0..5 for the round-2/3 merge trims: 0|1 = PS3_AB bit 0 (parity), 2|3 = bit 1, 4|5 = bit 2 */
+static int spu_ab_sel_parse(const char* v)
+{
+    const char* ab = getenv("PS3_AB");
+    if (!v || *v < '0' || *v > '5' || v[1] || !ab || !*ab || *ab == '0') return -1;
+    return *v - '0';
+}
+static int spu_ab_sel_on(int sel, int phase) { return ((phase >> (sel >> 1)) & 1) == (sel & 1); }
+static const char* spu_ab_sel_name(int sel)
+{
+    static const char* n[6] = { "on in PS3_AB phases with bit 0 = 0 (even)", "on in PS3_AB phases with bit 0 = 1 (odd)",
+                                "on in PS3_AB phases with bit 1 = 0", "on in PS3_AB phases with bit 1 = 1",
+                                "on in PS3_AB phases with bit 2 = 0", "on in PS3_AB phases with bit 2 = 1" };
+    return n[sel];
+}
+#include <stdatomic.h>
+static _Atomic unsigned long long s_hdl_checked, s_hdl_differ;
+/* SPU_RM_HDL_VERIFY=1: every bracket of a --hdl build compares host_depth with the value the lean path would
+ * store (where 0: before the call, want = entry value; 1: after it, want = entry + 1), then runs the old ++/--. */
+static void spu_hdl_check(spu_context* ctx, uint32_t want, int where)
+{
+    const unsigned long long n = atomic_fetch_add_explicit(&s_hdl_checked, 1, memory_order_relaxed) + 1;
+    if (ctx->host_depth != want) {
+        const unsigned long long m = atomic_fetch_add_explicit(&s_hdl_differ, 1, memory_order_relaxed) + 1;
+        if (m <= 16 || (m & (m - 1)) == 0)
+            fprintf(stderr, "[SPU] rm host_depth verify: DIFFER #%llu %s the call: host_depth=%u lean=%u img=%d pc=0x%05X\n",
+                    m, where ? "after" : "before", ctx->host_depth, want, ctx->image_id, ctx->pc & SPU_LS_MASK);
+    }
+    if ((n & ((1ull << 24) - 1)) == 0 || n == (1ull << 16) || n == (1ull << 20))
+        fprintf(stderr, "[SPU] rm host_depth verify: %llu checked, %llu differ\n",
+                n, (unsigned long long)atomic_load_explicit(&s_hdl_differ, memory_order_relaxed));
+}
+__attribute__((noinline, cold)) void spu_hdl_slow(spu_context* ctx, uint64_t hdx, int out)
+{
+    if ((hdx >> 32) == 2) spu_hdl_check(ctx, (uint32_t)hdx + (out ? 1u : 0u), out);
+    if (out) ctx->host_depth--; else ctx->host_depth++;
+}
 #endif
 
 #ifdef __cplusplus
@@ -2620,11 +2660,22 @@ static void spu_rc_init(void)
                     const char* le = getenv("SPU_RM_HOTL");
                     const char* lp = getenv("SPU_RM_HOTL_PHASE");
                     const char* ab = getenv("PS3_AB");
+                    (void)ab;
                     s_hotl_on = (le && *le == '0') ? 0 : 1;
-                    if (s_hotl_on && lp && (*lp == '0' || *lp == '1') && ab && *ab && *ab != '0') s_hotl_phase = *lp - '0';
+                    if (s_hotl_on) s_hotl_phase = spu_ab_sel_parse(lp);
                     __atomic_store_n(&g_spu_hotl, s_hotl_phase >= 0 ? 0 : s_hotl_on, __ATOMIC_RELAXED);
                     fprintf(stderr, "[SPU] rm hot block local (SPU_RM_HOTL, --hotl builds): %s\n",
-                            !s_hotl_on ? "OFF" : s_hotl_phase >= 0 ? (s_hotl_phase ? "on in odd PS3_AB phases" : "on in even PS3_AB phases") : "ON");
+                            !s_hotl_on ? "OFF" : s_hotl_phase >= 0 ? spu_ab_sel_name(s_hotl_phase) : "ON");
+                }
+                {   /* spu_rm_hdl.h (--hdl builds): call brackets store host_depth from the function-entry value */
+                    const char* de = getenv("SPU_RM_HDL");
+                    const char* dv = getenv("SPU_RM_HDL_VERIFY");
+                    s_hdl_on = (de && *de == '0') ? 0 : (dv && *dv == '1') ? 2 : 1;
+                    if (s_hdl_on == 1) s_hdl_phase = spu_ab_sel_parse(getenv("SPU_RM_HDL_PHASE"));
+                    __atomic_store_n(&g_spu_hdl, s_hdl_phase >= 0 ? 0 : s_hdl_on, __ATOMIC_RELAXED);
+                    fprintf(stderr, "[SPU] rm host_depth local (SPU_RM_HDL, --hdl builds): %s\n",
+                            !s_hdl_on ? "OFF" : s_hdl_on == 2 ? "VERIFY (old ++/--, checks every call)" :
+                            s_hdl_phase >= 0 ? spu_ab_sel_name(s_hdl_phase) : "ON");
                 }
                 fprintf(stderr, "[SPU] rm hop write-back skip (SPU_RM_HOPK, --hopk builds): %s\n",
                         hk == 0 ? "OFF" : hk == 2 ? "VERIFY (poison stores)" : s_hopk_phase >= 0 ? (s_hopk_phase ? "on in odd PS3_AB phases" : "on in even PS3_AB phases") : "ON");
@@ -4959,7 +5010,8 @@ void spu_cpu_trims_ab_phase(int phase)
     (void)phase;
 #if defined(__APPLE__)
     { extern void spu_hop_steps_ab_phase(int); spu_hop_steps_ab_phase(phase); }   /* spu_drain.c: SPU_HOP_STEPS_PHASE */
-    if (s_hotl_on == 1 && s_hotl_phase >= 0) __atomic_store_n(&g_spu_hotl, (phase & 1) == s_hotl_phase ? 1 : 0, __ATOMIC_RELAXED);
+    if (s_hotl_on == 1 && s_hotl_phase >= 0) __atomic_store_n(&g_spu_hotl, spu_ab_sel_on(s_hotl_phase, phase), __ATOMIC_RELAXED);
+    if (s_hdl_on == 1 && s_hdl_phase >= 0) __atomic_store_n(&g_spu_hdl, spu_ab_sel_on(s_hdl_phase, phase), __ATOMIC_RELAXED);
     if (s_hopk_on == 1 && s_hopk_phase >= 0) __atomic_store_n(&g_spu_hopk, (phase & 1) == s_hopk_phase ? 1 : 0, __ATOMIC_RELAXED);
 #endif
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(SPU_DP_FPCR_OLD)
