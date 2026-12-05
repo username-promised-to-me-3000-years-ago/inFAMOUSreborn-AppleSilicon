@@ -58,6 +58,9 @@ static int s_hotl_on = 0, s_hotl_phase = -1;
 /* spu_rm_hdl.h (spu_merge.py --hdl): 0 = the old host_depth++/-- until the init below; 1 on, 2 verify */
 int g_spu_hdl = 0;
 static int s_hdl_on = 0, s_hdl_phase = -1;
+/* spu_rm_dwb.h (spu_merge.py --dwb): 0 = the old bodies (all write-backs) until the init below; 1 on, 2 verify */
+int g_spu_dwb = 0;
+static int s_dwb_on = 0, s_dwb_phase = -1;
 /* <NAME>_PHASE=0..5 for the round-2/3 merge trims: 0|1 = PS3_AB bit 0 (parity), 2|3 = bit 1, 4|5 = bit 2 */
 static int spu_ab_sel_parse(const char* v)
 {
@@ -94,6 +97,31 @@ __attribute__((noinline, cold)) void spu_hdl_slow(spu_context* ctx, uint64_t hdx
 {
     if ((hdx >> 32) == 2) spu_hdl_check(ctx, (uint32_t)hdx + (out ? 1u : 0u), out);
     if (out) ctx->host_depth--; else ctx->host_depth++;
+}
+static _Atomic unsigned long long s_dwb_checked, s_dwb_differ, s_dwb_ctx;
+/* SPU_RM_DWB_VERIFY=1: the F_dwbv bodies of a --dwb build store a poison value where F_dwb leaves a write-back
+ * out (_u64[1] low 48 bits = function << 24 | kind << 20 | target), and check at entry that no register live there
+ * by spu_dwb.py's summary pass holds the poison (differ). Registers only its site pass calls live: "ctx" (info). */
+void spu_dwb_check(spu_context* ctx, uint32_t fn, uint64_t live_lo, uint64_t live_hi, uint64_t ctx_lo, uint64_t ctx_hi)
+{
+    const unsigned long long n = atomic_fetch_add_explicit(&s_dwb_checked, 1, memory_order_relaxed) + 1;
+    for (int r = 0; r < 128; r++) {
+        const int lv = (int)(((r < 64) ? live_lo >> r : live_hi >> (r - 64)) & 1);
+        const int cx = (int)(((r < 64) ? ctx_lo >> r : ctx_hi >> (r - 64)) & 1);
+        if (!lv && !cx) continue;
+        const uint64_t w1 = ctx->gpr[r]._u64[1];
+        if (ctx->gpr[r]._u64[0] != 0xA5A5A5A5A5A5A5A5ull || (w1 >> 48) != 0xA5A5u) continue;
+        const unsigned long long m = atomic_fetch_add_explicit(lv ? &s_dwb_differ : &s_dwb_ctx, 1, memory_order_relaxed) + 1;
+        if (m <= 16 || (m & (m - 1)) == 0)
+            fprintf(stderr, "[SPU] rm dead write-back verify: %s #%llu r%d poisoned at entry of 0x%05X img=%d, "
+                    "written in 0x%05X at %s 0x%05X\n", lv ? "DIFFER" : "ctx", m, r, fn, ctx->image_id,
+                    (unsigned)((w1 >> 24) & 0xFFFFFu), ((w1 >> 20) & 15) == 1 ? "hop" : ((w1 >> 20) & 15) == 2 ? "exit" : "call",
+                    (unsigned)(w1 & 0xFFFFFu));
+    }
+    if ((n & ((1ull << 24) - 1)) == 0 || n == (1ull << 16) || n == (1ull << 20))
+        fprintf(stderr, "[SPU] rm dead write-back verify: %llu checked, %llu differ (%llu ctx)\n",
+                n, (unsigned long long)atomic_load_explicit(&s_dwb_differ, memory_order_relaxed),
+                (unsigned long long)atomic_load_explicit(&s_dwb_ctx, memory_order_relaxed));
 }
 #endif
 
@@ -2677,6 +2705,16 @@ static void spu_rc_init(void)
                             !s_hdl_on ? "OFF" : s_hdl_on == 2 ? "VERIFY (old ++/--, checks every call)" :
                             s_hdl_phase >= 0 ? spu_ab_sel_name(s_hdl_phase) : "ON");
                 }
+                {   /* spu_rm_dwb.h (--dwb builds): write-backs of registers dead at the target left out */
+                    const char* we = getenv("SPU_RM_DWB");
+                    const char* wv = getenv("SPU_RM_DWB_VERIFY");
+                    s_dwb_on = (we && *we == '0') ? 0 : (wv && *wv == '1') ? 2 : 1;
+                    if (s_dwb_on == 1) s_dwb_phase = spu_ab_sel_parse(getenv("SPU_RM_DWB_PHASE"));
+                    __atomic_store_n(&g_spu_dwb, s_dwb_phase >= 0 ? 0 : s_dwb_on, __ATOMIC_RELAXED);
+                    fprintf(stderr, "[SPU] rm dead write-back skip (SPU_RM_DWB, --dwb builds): %s\n",
+                            !s_dwb_on ? "OFF" : s_dwb_on == 2 ? "VERIFY (poison stores, entry checks)" :
+                            s_dwb_phase >= 0 ? spu_ab_sel_name(s_dwb_phase) : "ON");
+                }
                 fprintf(stderr, "[SPU] rm hop write-back skip (SPU_RM_HOPK, --hopk builds): %s\n",
                         hk == 0 ? "OFF" : hk == 2 ? "VERIFY (poison stores)" : s_hopk_phase >= 0 ? (s_hopk_phase ? "on in odd PS3_AB phases" : "on in even PS3_AB phases") : "ON");
             }
@@ -5012,6 +5050,7 @@ void spu_cpu_trims_ab_phase(int phase)
     { extern void spu_hop_steps_ab_phase(int); spu_hop_steps_ab_phase(phase); }   /* spu_drain.c: SPU_HOP_STEPS_PHASE */
     if (s_hotl_on == 1 && s_hotl_phase >= 0) __atomic_store_n(&g_spu_hotl, spu_ab_sel_on(s_hotl_phase, phase), __ATOMIC_RELAXED);
     if (s_hdl_on == 1 && s_hdl_phase >= 0) __atomic_store_n(&g_spu_hdl, spu_ab_sel_on(s_hdl_phase, phase), __ATOMIC_RELAXED);
+    if (s_dwb_on == 1 && s_dwb_phase >= 0) __atomic_store_n(&g_spu_dwb, spu_ab_sel_on(s_dwb_phase, phase), __ATOMIC_RELAXED);
     if (s_hopk_on == 1 && s_hopk_phase >= 0) __atomic_store_n(&g_spu_hopk, (phase & 1) == s_hopk_phase ? 1 : 0, __ATOMIC_RELAXED);
 #endif
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(SPU_DP_FPCR_OLD)
