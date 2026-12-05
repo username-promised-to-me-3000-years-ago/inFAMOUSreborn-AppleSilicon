@@ -52,6 +52,9 @@
 /* spu_rm_hopk.h: 0 = old stores until the init below has read SPU_RM_HOPK (safe before then) */
 int g_spu_hopk = 0;
 static int s_hopk_on = 0, s_hopk_phase = -1;
+/* spu_rm_hotl.h (spu_merge.py --hotl): 0 = the old per-call hot block lookup until the init below */
+int g_spu_hotl = 0;
+static int s_hotl_on = 0, s_hotl_phase = -1;
 #endif
 
 #ifdef __cplusplus
@@ -2613,6 +2616,16 @@ static void spu_rc_init(void)
                     if (ab && *ab && *ab != '0') s_hopk_phase = *hp - '0';
                 }
                 __atomic_store_n(&g_spu_hopk, s_hopk_phase >= 0 ? 0 : hk, __ATOMIC_RELAXED);
+                {   /* spu_rm_hotl.h (--hotl builds): hot block pointer in a local per merged function */
+                    const char* le = getenv("SPU_RM_HOTL");
+                    const char* lp = getenv("SPU_RM_HOTL_PHASE");
+                    const char* ab = getenv("PS3_AB");
+                    s_hotl_on = (le && *le == '0') ? 0 : 1;
+                    if (s_hotl_on && lp && (*lp == '0' || *lp == '1') && ab && *ab && *ab != '0') s_hotl_phase = *lp - '0';
+                    __atomic_store_n(&g_spu_hotl, s_hotl_phase >= 0 ? 0 : s_hotl_on, __ATOMIC_RELAXED);
+                    fprintf(stderr, "[SPU] rm hot block local (SPU_RM_HOTL, --hotl builds): %s\n",
+                            !s_hotl_on ? "OFF" : s_hotl_phase >= 0 ? (s_hotl_phase ? "on in odd PS3_AB phases" : "on in even PS3_AB phases") : "ON");
+                }
                 fprintf(stderr, "[SPU] rm hop write-back skip (SPU_RM_HOPK, --hopk builds): %s\n",
                         hk == 0 ? "OFF" : hk == 2 ? "VERIFY (poison stores)" : s_hopk_phase >= 0 ? (s_hopk_phase ? "on in odd PS3_AB phases" : "on in even PS3_AB phases") : "ON");
             }
@@ -4946,6 +4959,7 @@ void spu_cpu_trims_ab_phase(int phase)
     (void)phase;
 #if defined(__APPLE__)
     { extern void spu_hop_steps_ab_phase(int); spu_hop_steps_ab_phase(phase); }   /* spu_drain.c: SPU_HOP_STEPS_PHASE */
+    if (s_hotl_on == 1 && s_hotl_phase >= 0) __atomic_store_n(&g_spu_hotl, (phase & 1) == s_hotl_phase ? 1 : 0, __ATOMIC_RELAXED);
     if (s_hopk_on == 1 && s_hopk_phase >= 0) __atomic_store_n(&g_spu_hopk, (phase & 1) == s_hopk_phase ? 1 : 0, __ATOMIC_RELAXED);
 #endif
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(SPU_DP_FPCR_OLD)

@@ -127,6 +127,31 @@ def process(src, st=None):
         if 'spu_rm_hopk.h' not in res: raise ValueError('spu_hopk: no spu_xfk.h include')
     return res, st
 
+def process_hotl(src):
+    """spu_merge.py --hotl: functions with lifted calls keep the SPU hot block pointer in a local (spu_rm_hotl.h)"""
+    lines = src.split('\n'); out = []; i = 0; nf = nc = 0
+    while i < len(lines):
+        if FN.match(lines[i]):
+            j = i + 1
+            while lines[j] != '}': j += 1
+            body = lines[i + 1:j]
+            if any('spu_drain_call(ctx, ' in l for l in body):
+                nf += 1
+                out.append(lines[i]); out.append('\tSPU_HL_DECL;')
+                for l in body:
+                    nc += l.count('spu_drain_call(ctx, ')
+                    out.append(l.replace('spu_drain_call(ctx, ', 'SPU_DRAIN_CALL_HL(ctx, '))
+            else:
+                out.append(lines[i]); out += body
+            out.append('}'); i = j + 1
+        else:
+            out.append(lines[i]); i += 1
+    res = '\n'.join(out)
+    if nf:
+        res = re.sub(r'^(#include "spu_xfk\.h"[^\n]*)$', r'\1\n#include "spu_rm_hotl.h"   /* spu_merge.py --hotl */', res, count=1, flags=re.M)
+        if 'spu_rm_hotl.h' not in res: raise ValueError('hotl: no spu_xfk.h include')
+    return res, dict(hotl_fns=nf, hotl_calls=nc)
+
 if __name__ == '__main__':
     tot = dict(hops=0, wb=0, moved=0, hops_changed=0)
     for p in [a for a in sys.argv[1:] if not a.startswith('--')]:
