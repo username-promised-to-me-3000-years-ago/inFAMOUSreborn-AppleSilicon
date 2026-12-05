@@ -2397,6 +2397,61 @@ void flow_lookup_alloc(unsigned int p) {
 /* Cross-fragment trampoline pointer (matches the lifted header's TLS decl). */
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = nullptr;
 
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__clang__)
+/* PPU_TRAMP_SLOT (Apple arm64; ppu_tramp_slot.h, force-included into the lifted PPU TUs when CMake
+ * PORT_PPU_TRAMP_SLOT=ON): the lifted code reaches g_trampoline_fn through this thread's address of it, kept in a
+ * pthread TSD slot of our own and read inline, instead of a _tlv_get_addr call per access. Same object; this file
+ * and ppu_ss_probe.cpp keep the thread-local by name. g_ppu_tramp_key < 0 = every lifted access goes through
+ * ppu_tramp_fill to the thread-local. PPU_TRAMP_SLOT=0 = off, PPU_TRAMP_SLOT_PHASE=0|1 = on only in PS3_AB phases
+ * of that parity (the off phase pays one extra call; PORT_PPU_TRAMP_SLOT=OFF is the old code exactly). */
+#  include <pthread.h>
+extern "C" { long g_ppu_tramp_key = -1; }
+extern "C" volatile int g_ab_phase;
+static long s_ppu_tramp_slot = -1;   /* the TSD slot (constructor); -1 = unusable */
+static int s_ppu_tramp_phase = -1;   /* PPU_TRAMP_SLOT_PHASE */
+static int s_ppu_tramp_on = 0;       /* PPU_TRAMP_SLOT (start) */
+__attribute__((constructor)) static void ppu_tramp_key_init(void)
+{
+    pthread_key_t k;
+    if (pthread_key_create(&k, NULL) != 0) return;
+    void* const marker = (void*)(uintptr_t)0x7A3B5C1Du;
+    pthread_setspecific(k, marker);
+    uintptr_t b;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(b));
+    void* got = ((void* const*)(b & ~(uintptr_t)7))[k];
+    const int ok = got == marker && pthread_getspecific(k) == marker;
+    pthread_setspecific(k, NULL);
+    if (ok) s_ppu_tramp_slot = (long)k;
+}
+extern "C" __attribute__((noinline)) void (**ppu_tramp_fill(void))(void*)
+{
+    void (**const p)(void*) = &g_trampoline_fn;
+    if (__atomic_load_n(&g_ppu_tramp_key, __ATOMIC_RELAXED) >= 0)
+        pthread_setspecific((pthread_key_t)s_ppu_tramp_slot, (void*)p);
+    return p;
+}
+/* Before the guest starts (ppu_run). The environment is read here, not in the constructor (the iOS shell sets it in
+ * main). Safe at any time: a key change only picks how the same object is reached. */
+extern "C" void ppu_tramp_init(void)
+{
+    const char* e = getenv("PPU_TRAMP_SLOT");
+    const char* ph = getenv("PPU_TRAMP_SLOT_PHASE");
+    s_ppu_tramp_on = !(e && *e == '0') && s_ppu_tramp_slot >= 0;
+    if (s_ppu_tramp_on && ph && (*ph == '0' || *ph == '1')) s_ppu_tramp_phase = *ph - '0';
+    const long k = (s_ppu_tramp_on && (s_ppu_tramp_phase < 0 || (g_ab_phase & 1) == s_ppu_tramp_phase))
+        ? s_ppu_tramp_slot : -1L;
+    __atomic_store_n(&g_ppu_tramp_key, k, __ATOMIC_RELAXED);
+    fprintf(stderr, "[ppu] lifted g_trampoline_fn through a TSD slot (PPU_TRAMP_SLOT): %s (slot %ld%s)\n",
+            s_ppu_tramp_slot < 0 ? "unavailable" : s_ppu_tramp_on ? "on" : "off",
+            s_ppu_tramp_slot, s_ppu_tramp_phase >= 0 ? ", phase switch" : "");
+}
+extern "C" void ppu_tramp_ab_phase(int phase)
+{
+    if (!s_ppu_tramp_on || s_ppu_tramp_phase < 0) return;
+    __atomic_store_n(&g_ppu_tramp_key, (phase & 1) == s_ppu_tramp_phase ? s_ppu_tramp_slot : -1L, __ATOMIC_RELAXED);
+}
+#endif
+
 /* Per-thread active guest context, for the crash handler to report the guest PC
  * (ctx->pc, updated by lifted code at block boundaries) of a host AV. */
 extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx = nullptr;
@@ -4854,6 +4909,9 @@ static void* ab_thread_apple(void* p)
 #if defined(PPU_HOT_FAST)
         ppu_hot_ab_phase((int)k);   /* PPU_FAST_TLS_PHASE */
 #endif
+#if defined(__aarch64__) && defined(__clang__)
+        ppu_tramp_ab_phase((int)k);   /* PPU_TRAMP_SLOT_PHASE */
+#endif
         if (nx) { const int x = xs[k % nx]; g_abx = x;
             fprintf(stderr, "[ABX] phase %u x 0x%02X (v132 factorial A/B bits)\n", k, x); }
         g_ab_mask = m;
@@ -5654,6 +5712,10 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
      * the buffer for minutes and were LOST when the run was killed -- which
      * made "the log line is absent" unusable as evidence. */
     setvbuf(stdout, NULL, _IONBF, 0);
+
+#if defined(PORT_PPU_TRAMP_SLOT) && defined(__APPLE__) && defined(__aarch64__) && defined(__clang__)
+    ppu_tramp_init();   /* PPU_TRAMP_SLOT: before any lifted code runs (safe later too) */
+#endif
 
 #ifdef PORT_PPU_MEMLEAN_ALL
     /* v245: initialise vm_fast limits and the reservation mirror before a

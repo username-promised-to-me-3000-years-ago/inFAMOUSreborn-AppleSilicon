@@ -1056,6 +1056,18 @@ else()
                 COMPILE_DEFINITIONS "PPU_INLINE_LOADS;PPU_NO_PRESERVE_MOST")
             message(STATUS "Lifted PPU:      inline guest loads/stores (PORT_APPLE_INLINE_LOADS=ON)")
         endif()
+        # PORT_PPU_TRAMP_SLOT (Apple, default ON; acts on arm64 only): force-include
+        # ps3recomp/runtime/ppu/ppu_tramp_slot.h into the lifted PPU TUs, so their g_trampoline_fn accesses read
+        # this thread's address of it from a TSD slot inline instead of calling _tlv_get_addr. Same object, no
+        # generated file changes. Run time: PPU_TRAMP_SLOT=0 off, PPU_TRAMP_SLOT_PHASE=0|1. OFF = old code exactly.
+        # Flipping it recompiles the five lifted TUs.
+        option(PORT_PPU_TRAMP_SLOT "Apple arm64: lifted g_trampoline_fn through a TSD slot, not _tlv_get_addr" ON)
+        if(PORT_PPU_TRAMP_SLOT)
+            set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "--include=ppu_tramp_slot.h")
+            set_property(SOURCE "${PS3RECOMP_DIR}/runtime/ppu/ppu_loader.cpp" APPEND
+                         PROPERTY COMPILE_DEFINITIONS PORT_PPU_TRAMP_SLOT=1)
+            message(STATUS "Lifted PPU:      g_trampoline_fn through a TSD slot (PORT_PPU_TRAMP_SLOT=ON)")
+        endif()
     endif()
 endif()
 
