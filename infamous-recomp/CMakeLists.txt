@@ -559,7 +559,8 @@ if(PORT_ENABLE_SPU)
         # SPU_MERGE_PHASE=0|1 = in PS3_AB phases of that parity. OFF = not generated, not built.
         if(APPLE)
             option(PORT_SPU_MERGE "Apple: region-merged twins of the lifted SPU job modules (spu_merge.py)" ON)
-            # test: extra spu_merge.py arguments, e.g. "--no-chains" (loop regions only; chains are the default)
+            # test: extra spu_merge.py arguments, e.g. "--no-chains" (loop regions only; chains are the default),
+            # "--ewb" (early write-back, spu_ewb.py), "--ewb-verify" (the same, removed write-backs checked)
             set(PORT_SPU_MERGE_ARGS "" CACHE STRING "Apple test: extra spu_merge.py arguments (e.g. --no-chains)")
             if(PORT_SPU_MERGE)
                 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -574,7 +575,7 @@ if(PORT_ENABLE_SPU)
                     list(APPEND _margs --out "${_rmname}")
                 endif()
                 set(_mtools "")
-                foreach(_t IN ITEMS spu_merge.py spu_regcache.py spu_ibfast.py spu_v200.py spu_hopk.py)
+                foreach(_t IN ITEMS spu_merge.py spu_regcache.py spu_ibfast.py spu_v200.py spu_hopk.py spu_ewb.py)
                     list(APPEND _mtools "${PS3RECOMP_DIR}/tools/${_t}")
                 endforeach()
                 # dead write-back drops (spu_dwb.py; default since 12-05, --no-dwb = none) also read the module
