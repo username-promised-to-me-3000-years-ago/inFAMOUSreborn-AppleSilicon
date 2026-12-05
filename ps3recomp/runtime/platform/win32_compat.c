@@ -1383,13 +1383,16 @@ static unsigned pl_bucket(const volatile void* a)
     x ^= x >> 17; x *= 0x9E3779B1u; x ^= x >> 13;
     return (unsigned)(x % PL_BUCKETS);
 }
+/* The watched word is written by interlocked ops outside the bucket lock, so read it with an atomic
+ * load (relaxed: the bucket mutex orders the compare against the waker's broadcast). Same single
+ * load as before on arm64 and x86; it just stops being a C data race (ThreadSanitizer). */
 static int pl_equal(const volatile void* a, const void* cmp, size_t size)
 {
     switch (size) {
-    case 1: return *(const volatile uint8_t*)a  == *(const uint8_t*)cmp;
-    case 2: return *(const volatile uint16_t*)a == *(const uint16_t*)cmp;
-    case 4: return *(const volatile uint32_t*)a == *(const uint32_t*)cmp;
-    case 8: return *(const volatile uint64_t*)a == *(const uint64_t*)cmp;
+    case 1: return __atomic_load_n((const volatile uint8_t*)a,  __ATOMIC_RELAXED) == *(const uint8_t*)cmp;
+    case 2: return __atomic_load_n((const volatile uint16_t*)a, __ATOMIC_RELAXED) == *(const uint16_t*)cmp;
+    case 4: return __atomic_load_n((const volatile uint32_t*)a, __ATOMIC_RELAXED) == *(const uint32_t*)cmp;
+    case 8: return __atomic_load_n((const volatile uint64_t*)a, __ATOMIC_RELAXED) == *(const uint64_t*)cmp;
     default: return memcmp((const void*)a, cmp, size) == 0;
     }
 }
