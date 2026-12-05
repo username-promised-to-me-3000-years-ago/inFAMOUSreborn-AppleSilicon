@@ -4884,6 +4884,8 @@ extern "C" void ps3_ab_start(void)
 #include <pthread.h>
 extern "C" void spu_hot_ab_phase(int);   /* spu_drain.c: SPU_FAST_TLS_PHASE */
 extern "C" void spu_cpu_trims_ab_phase(int);   /* spu_channels.c: SPU_DP_FPCR_PHASE, SPU_IBF_MEMO_PHASE */
+extern "C" void ps3_wake_trims_ab_phase(int);  /* win32_compat.c: CV_SKIP_PHASE */
+extern "C" void sys_mutex_ab_phase(int);       /* sys_mutex.c: MTX_TIMED_WAKE_PHASE */
 static void* ab_thread_apple(void* p)
 {
     unsigned sec = (unsigned)(uintptr_t)p;
@@ -4905,6 +4907,8 @@ static void* ab_thread_apple(void* p)
 #if defined(__APPLE__)
         spu_hot_ab_phase((int)k);   /* SPU_FAST_TLS_PHASE */
         spu_cpu_trims_ab_phase((int)k);   /* SPU_DP_FPCR_PHASE, SPU_IBF_MEMO_PHASE */
+        ps3_wake_trims_ab_phase((int)k);  /* CV_SKIP_PHASE */
+        sys_mutex_ab_phase((int)k);       /* MTX_TIMED_WAKE_PHASE */
 #endif
 #if defined(PPU_HOT_FAST)
         ppu_hot_ab_phase((int)k);   /* PPU_FAST_TLS_PHASE */

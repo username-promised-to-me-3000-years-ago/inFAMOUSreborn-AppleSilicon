@@ -2036,6 +2036,50 @@ LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_F
         __atomic_exchange_n(&s_top_filter, filter, __ATOMIC_ACQ_REL);
 }
 
+#if defined(__APPLE__)
+/* CV_SKIP (see ps3_condvar in win32_compat.h): read once at the first wake; PS3_AB phase flips via
+ * ps3_wake_trims_ab_phase (ppu_loader.cpp's phase clock). */
+int ps3_cv_skip_cur = -1;
+static int s_cv_skip_on = -1, s_cv_skip_phase = -1, s_cv_last_phase = -1;
+static unsigned long long s_cv_n, s_cv_skipped;
+int ps3_cv_skip_init(void)
+{
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lk);
+    if (s_cv_skip_on < 0) {
+        const char* e = getenv("CV_SKIP");
+        const char* p = getenv("CV_SKIP_PHASE");
+        const char* st = getenv("CV_SKIP_STATS");
+        int on = !(e && *e == '0');
+        if (on && st && *st == '1') on = 2;
+        s_cv_skip_phase = (on && p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+        fprintf(stderr, "[cv] condvar wake skips when nobody sleeps (CV_SKIP): %s%s%s\n",
+                on ? "on" : "off (CV_SKIP=0)", s_cv_skip_phase >= 0 ? (s_cv_skip_phase ? ", phase 1" : ", phase 0") : "",
+                on == 2 ? ", stats" : "");
+        s_cv_skip_on = on;
+        const int lp = __atomic_load_n(&s_cv_last_phase, __ATOMIC_RELAXED);
+        __atomic_store_n(&ps3_cv_skip_cur, (s_cv_skip_phase >= 0 && lp >= 0 && (lp & 1) != s_cv_skip_phase) ? 0 : on,
+                         __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&lk);
+    return __atomic_load_n(&ps3_cv_skip_cur, __ATOMIC_RELAXED);
+}
+void ps3_cv_skip_stat(int skipped)
+{
+    const unsigned long long n = __atomic_add_fetch(&s_cv_n, 1, __ATOMIC_RELAXED);
+    if (skipped) __atomic_add_fetch(&s_cv_skipped, 1, __ATOMIC_RELAXED);
+    if ((n & ((1ull << 22) - 1)) == 0)
+        fprintf(stderr, "[cv] skip: %llu wakes, %llu skipped (no sleeper)\n", n, __atomic_load_n(&s_cv_skipped, __ATOMIC_RELAXED));
+}
+/* PS3_AB phase hook for the platform-level wake trims (CV_SKIP_PHASE). */
+void ps3_wake_trims_ab_phase(int phase)
+{
+    __atomic_store_n(&s_cv_last_phase, phase, __ATOMIC_RELAXED);
+    if (s_cv_skip_on > 0 && s_cv_skip_phase >= 0)
+        __atomic_store_n(&ps3_cv_skip_cur, (phase & 1) == s_cv_skip_phase ? s_cv_skip_on : 0, __ATOMIC_RELAXED);
+}
+#endif
+
 #else  /* _WIN32 */
 /* Nothing to build: the header is a passthrough to <windows.h> there. */
 typedef int ps3_win32_compat_not_needed_on_windows;

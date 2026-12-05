@@ -523,7 +523,32 @@ typedef void*  CONDITION_VARIABLE;
 typedef CONDITION_VARIABLE* PCONDITION_VARIABLE;
 #define CONDITION_VARIABLE_INIT NULL
 
+#if defined(__APPLE__)
+/* CV_SKIP (Apple, 12-05): Wake*ConditionVariable skips its lock + broadcast when no thread sleeps on the object.
+ * spu_ch_wake (~27k/s) and the SPURS lane pool (~13k/s) wake condvars nobody waits on almost every time.
+ * nwait counts sleepers (changed under cv->m, around the generation read and the sleep). A waker does a full fence,
+ * then reads nwait; 0 means no sleeper has read the generation yet, so the skipped bump is the same as a bump that
+ * happened just before the next sleeper's read (a legal order of the old code: that sleeper sleeps either way).
+ * Exact. CV_SKIP=0 old path, CV_SKIP_PHASE=0|1 (PS3_AB phase parity), CV_SKIP_STATS=1 logs "[cv] skip" counts
+ * every 2^22 wakes. State in win32_compat.c. */
+typedef struct { pthread_mutex_t m; pthread_cond_t c; unsigned gen; int nwait; } ps3_condvar;
+extern int ps3_cv_skip_cur;          /* -1 = not read yet, 0 = old path, 1 = skip, 2 = skip + stats */
+int ps3_cv_skip_init(void);
+void ps3_cv_skip_stat(int skipped);
+/* 1 when the wake can be skipped (no sleeper). */
+static inline int ps3__cv_skip(ps3_condvar* cv)
+{
+    int s = __atomic_load_n(&ps3_cv_skip_cur, __ATOMIC_RELAXED);
+    if (__builtin_expect(s < 0, 0)) s = ps3_cv_skip_init();
+    if (!s) return 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const int none = __atomic_load_n(&cv->nwait, __ATOMIC_RELAXED) == 0;
+    if (__builtin_expect(s == 2, 0)) ps3_cv_skip_stat(none);
+    return none;
+}
+#else
 typedef struct { pthread_mutex_t m; pthread_cond_t c; unsigned gen; } ps3_condvar;
+#endif
 
 static inline void ps3__cv_init(void* p)
 {
@@ -531,6 +556,9 @@ static inline void ps3__cv_init(void* p)
     pthread_mutex_init(&cv->m, NULL);
     pthread_cond_init(&cv->c, NULL);
     cv->gen = 0;
+#if defined(__APPLE__)
+    cv->nwait = 0;
+#endif
 }
 static inline ps3_condvar* ps3_cv(CONDITION_VARIABLE* c)
 { return (ps3_condvar*)ps3_lazy_obj((void**)c, sizeof(ps3_condvar), ps3__cv_init); }
@@ -540,6 +568,9 @@ static inline void WakeConditionVariable(CONDITION_VARIABLE* c)
 {
     ps3_condvar* cv = ps3_cv(c);
     if (!cv) return;
+#if defined(__APPLE__)
+    if (ps3__cv_skip(cv)) return;   /* CV_SKIP */
+#endif
     pthread_mutex_lock(&cv->m);
     cv->gen++;
     pthread_cond_signal(&cv->c);
@@ -549,6 +580,9 @@ static inline void WakeAllConditionVariable(CONDITION_VARIABLE* c)
 {
     ps3_condvar* cv = ps3_cv(c);
     if (!cv) return;
+#if defined(__APPLE__)
+    if (ps3__cv_skip(cv)) return;   /* CV_SKIP */
+#endif
     pthread_mutex_lock(&cv->m);
     cv->gen++;
     pthread_cond_broadcast(&cv->c);
@@ -562,6 +596,9 @@ static inline BOOL ps3__cv_sleep(ps3_condvar* cv, DWORD ms,
 {
     if (!cv) return FALSE;
     pthread_mutex_lock(&cv->m);
+#if defined(__APPLE__)
+    __atomic_fetch_add(&cv->nwait, 1, __ATOMIC_SEQ_CST);   /* CV_SKIP: before the generation read */
+#endif
     unsigned g = cv->gen;
     unlock(lock);
     int rc = 0;
@@ -572,6 +609,9 @@ static inline BOOL ps3__cv_sleep(ps3_condvar* cv, DWORD ms,
         while (cv->gen == g && rc == 0) rc = pthread_cond_timedwait(&cv->c, &cv->m, &ts);
     }
     BOOL woke = (cv->gen != g);
+#if defined(__APPLE__)
+    __atomic_fetch_sub(&cv->nwait, 1, __ATOMIC_RELAXED);    /* CV_SKIP: after the last generation read */
+#endif
     pthread_mutex_unlock(&cv->m);
     relock(lock);
     if (!woke) SetLastError(ERROR_TIMEOUT);
