@@ -52,6 +52,121 @@ static int mtx_find_free(void)
     return -1;
 }
 
+#if defined(__APPLE__)
+/* MTX_TIMED_WAKE (Apple, 12-05): a timed sys_mutex_lock sleeps until the mutex is released, not in 200 us naps.
+ * Darwin has no pthread_mutex_timedlock; darwin_compat.h polls trylock + nanosleep(200 us). Bink Audio and Bink IO
+ * wait in timed locks all the time: ~4.9k wake-ups a second on the Mac, in menus and gameplay.
+ * Now: each slot has a side lock/cond/generation and a timed-waiter count. A timed waiter counts itself in, then
+ * (under the side lock) reads the generation, tries the host mutex and sleeps until the generation moves. Every host
+ * release of a guest mutex (sys_mutex_unlock, sys_cond_wait's release) goes through sys_mutex_host_unlock: unlock,
+ * full fence, and only when a timed waiter is counted, bump + broadcast under the side lock. Dekker on (waiter count,
+ * host lock word) with seq_cst fences on both sides: either the waiter's trylock sees the release or the releaser sees
+ * the count, so no wake is lost. Exact: same lock contract and the same CLOCK_REALTIME deadline; only the wait between
+ * tries changes (to "until released"); the last 10 ms before a deadline still poll, as the timer leeway of a condvar
+ * timeout is larger than nanosleep's. A wait is still capped at 20 ms as a safety net; a cap timeout after which the
+ * trylock succeeds with no generation change is a missed wake: MTX_TIMED_WAKE_VERIFY=1 logs
+ * "[mtx] MTX_TIMED_WAKE_VERIFY: N waits, M missed" every 4096 waits and must log M = 0.
+ * MTX_TIMED_WAKE=0 old poll (read at first use), MTX_TIMED_WAKE_PHASE=0|1 (PS3_AB phase parity). */
+#include <stdlib.h>
+typedef struct { int waiters; unsigned gen; pthread_mutex_t m; pthread_cond_t c; } mtx_tw;
+static mtx_tw s_tw[SYS_MUTEX_MAX];
+static pthread_once_t s_tw_once = PTHREAD_ONCE_INIT;
+static int s_tw_on = -1, s_tw_phase = -1, s_tw_verify, s_tw_cur, s_tw_last_phase = -1;
+static unsigned long long s_tw_waits, s_tw_missed;
+static void mtx_tw_init(void)
+{
+    for (int i = 0; i < SYS_MUTEX_MAX; i++) { pthread_mutex_init(&s_tw[i].m, NULL); pthread_cond_init(&s_tw[i].c, NULL); }
+    const char* e = getenv("MTX_TIMED_WAKE");
+    const char* p = getenv("MTX_TIMED_WAKE_PHASE");
+    const char* v = getenv("MTX_TIMED_WAKE_VERIFY");
+    int on = !(e && *e == '0');
+    s_tw_phase = (on && p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+    s_tw_verify = v && *v == '1';
+    const int lp = __atomic_load_n(&s_tw_last_phase, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_tw_cur, (s_tw_phase >= 0 && lp >= 0) ? (lp & 1) == s_tw_phase : on, __ATOMIC_RELAXED);
+    fprintf(stderr, "[mtx] timed sys_mutex_lock wakes on release (MTX_TIMED_WAKE): %s%s%s\n",
+            on ? "on" : "off (MTX_TIMED_WAKE=0)", s_tw_phase >= 0 ? (s_tw_phase ? ", phase 1" : ", phase 0") : "",
+            s_tw_verify ? ", verify" : "");
+    __atomic_store_n(&s_tw_on, on, __ATOMIC_RELEASE);
+}
+void sys_mutex_ab_phase(int phase)
+{
+    __atomic_store_n(&s_tw_last_phase, phase, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&s_tw_on, __ATOMIC_ACQUIRE) == 1 && s_tw_phase >= 0)
+        __atomic_store_n(&s_tw_cur, (phase & 1) == s_tw_phase, __ATOMIC_RELAXED);
+}
+/* Release one host level of a guest mutex and wake timed waiters (all host releases go through here). */
+void sys_mutex_host_unlock(sys_mutex_info* m)
+{
+    pthread_mutex_unlock(&m->mtx);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* the release before the reads below (Dekker with the waiter) */
+    if (__atomic_load_n(&s_tw_on, __ATOMIC_ACQUIRE) != 1) return;   /* off, or no timed wait has run yet */
+    mtx_tw* tw = &s_tw[m - g_sys_mutexes];
+    if (__atomic_load_n(&tw->waiters, __ATOMIC_RELAXED) == 0) return;
+    pthread_mutex_lock(&tw->m);
+    tw->gen++;
+    pthread_cond_broadcast(&tw->c);
+    pthread_mutex_unlock(&tw->m);
+}
+#define MTX_TW_MARGIN_NS 10000000L   /* < 1 s */
+static int mtx_rt_after(const struct timespec* a, const struct timespec* b)
+{ return a->tv_sec != b->tv_sec ? a->tv_sec > b->tv_sec : a->tv_nsec >= b->tv_nsec; }
+/* Timed host lock: 0, ETIMEDOUT, or a trylock error, like pthread_mutex_timedlock. */
+static int mtx_timed_lock(sys_mutex_info* m, const struct timespec* abs)
+{
+    pthread_once(&s_tw_once, mtx_tw_init);
+    int rc = pthread_mutex_trylock(&m->mtx);
+    if (rc != EBUSY) return rc;
+    if (!__atomic_load_n(&s_tw_cur, __ATOMIC_RELAXED)) return pthread_mutex_timedlock(&m->mtx, abs);   /* old poll */
+    mtx_tw* tw = &s_tw[m - g_sys_mutexes];
+    __atomic_fetch_add(&tw->waiters, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&tw->m);
+    for (;;) {
+        const unsigned g = tw->gen;
+        rc = pthread_mutex_trylock(&m->mtx);
+        if (rc != EBUSY) break;
+        struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+        if (mtx_rt_after(&now, abs)) { rc = ETIMEDOUT; break; }
+        /* Last 10 ms before the deadline: the old 200 us poll, so a timeout lands as close to its deadline as
+         * before (Darwin's timer leeway wakes a condvar timeout 3-10 ms late on a busy Mac; nanosleep less). */
+        struct timespec soon = now;
+        soon.tv_nsec += MTX_TW_MARGIN_NS;
+        if (soon.tv_nsec >= 1000000000L) { soon.tv_sec++; soon.tv_nsec -= 1000000000L; }
+        if (mtx_rt_after(&soon, abs)) {
+            pthread_mutex_unlock(&tw->m);
+            ps3__poll_sleep();
+            pthread_mutex_lock(&tw->m);
+            continue;
+        }
+        struct timespec cap = now, end = *abs;
+        cap.tv_nsec += 20000000L;
+        if (cap.tv_nsec >= 1000000000L) { cap.tv_sec++; cap.tv_nsec -= 1000000000L; }
+        end.tv_nsec -= MTX_TW_MARGIN_NS;
+        if (end.tv_nsec < 0) { end.tv_sec--; end.tv_nsec += 1000000000L; }
+        const struct timespec* until = mtx_rt_after(&cap, &end) ? &end : &cap;
+        int capped = 0;
+        while (tw->gen == g) {
+            if (pthread_cond_timedwait(&tw->c, &tw->m, until) == ETIMEDOUT) { capped = (until == &cap); break; }
+        }
+        if (s_tw_verify) {
+            const unsigned long long n = __atomic_add_fetch(&s_tw_waits, 1, __ATOMIC_RELAXED);
+            if (capped && tw->gen == g && pthread_mutex_trylock(&m->mtx) == 0) {
+                const unsigned long long d = __atomic_add_fetch(&s_tw_missed, 1, __ATOMIC_RELAXED);
+                if (d <= 8) fprintf(stderr, "[mtx] MTX_TIMED_WAKE_VERIFY missed wake: mutex %d\n", (int)(m - g_sys_mutexes) + 1);
+                rc = 0; break;
+            }
+            if ((n & 4095) == 0)
+                fprintf(stderr, "[mtx] MTX_TIMED_WAKE_VERIFY: %llu waits, %llu missed\n", n,
+                        __atomic_load_n(&s_tw_missed, __ATOMIC_RELAXED));
+        }
+    }
+    pthread_mutex_unlock(&tw->m);
+    __atomic_fetch_sub(&tw->waiters, 1, __ATOMIC_SEQ_CST);
+    return rc;
+}
+#endif
+
 /* Byteswap helper for writing u32 to guest memory */
 static void write_be32(uint32_t addr, uint32_t val)
 {
@@ -228,7 +343,11 @@ int64_t sys_mutex_lock(ppu_context* ctx)
             ts.tv_sec++;
             ts.tv_nsec -= 1000000000L;
         }
+#if defined(__APPLE__)
+        int rc = mtx_timed_lock(m, &ts);
+#else
         int rc = pthread_mutex_timedlock(&m->mtx, &ts);
+#endif
         if (rc == ETIMEDOUT) {
             return (int64_t)(int32_t)CELL_ETIMEDOUT;
         }
@@ -335,6 +454,8 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
 
 #ifdef _WIN32
     LeaveCriticalSection(&m->cs);
+#elif defined(__APPLE__)
+    sys_mutex_host_unlock(m);   /* + MTX_TIMED_WAKE */
 #else
     pthread_mutex_unlock(&m->mtx);
 #endif

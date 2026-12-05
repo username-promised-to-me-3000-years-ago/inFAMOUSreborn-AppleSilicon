@@ -36,7 +36,12 @@ static void cond_lock(sys_cond_info* c) { pthread_mutex_lock(&c->signal_lock); }
 static void cond_unlock(sys_cond_info* c) { pthread_mutex_unlock(&c->signal_lock); }
 static void cond_wake(sys_cond_info* c) { pthread_cond_broadcast(&c->cv); }
 static void guest_lock(sys_mutex_info* m) { pthread_mutex_lock(&m->mtx); }
+#if defined(__APPLE__)
+void sys_mutex_host_unlock(sys_mutex_info* m);   /* sys_mutex.c: unlock + MTX_TIMED_WAKE */
+static void guest_unlock(sys_mutex_info* m) { sys_mutex_host_unlock(m); }
+#else
 static void guest_unlock(sys_mutex_info* m) { pthread_mutex_unlock(&m->mtx); }
+#endif
 #endif
 
 /* Lock ordering is table -> condition. No caller holds the condition lock

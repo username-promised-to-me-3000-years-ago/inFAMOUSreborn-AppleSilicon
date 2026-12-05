@@ -1604,6 +1604,108 @@ static int test7_event_flags(void)
     return ok ? 0 : 1;
 }
 
+static unsigned __stdcall t8_timeout_waiter(void* p)
+{
+    struct { uint32_t mid; int32_t rc; ULONGLONG ms; }* a = p;
+    ppu_context ctx; ctx_init_for_thread(&ctx, alloc_tid());
+    ULONGLONG t0 = now_ms();
+    a->rc = call2((int64_t(*)(ppu_context*))sys_mutex_lock, &ctx, a->mid, 20000 /* 20 ms */);
+    a->ms = now_ms() - t0;
+    if (a->rc == CELL_OK) call1((int64_t(*)(ppu_context*))sys_mutex_unlock, &ctx, a->mid);
+    return 0;
+}
+
+/* =========================================================================
+ * TEST 8 -- Timed sys_mutex_lock hand-off
+ *
+ * T8_THREADS threads take one mutex T8_ITERS times each with a long timeout
+ * (sys_mutex_lock with timeout_us != 0, the path Bink uses). Half of the
+ * takes park in sys_cond_wait with a short timeout, so sys_cond_wait's
+ * release of the guest mutex hands it over too. Checks: every lock returns
+ * CELL_OK, no two holders overlap, the shared count is exact, and nothing
+ * hangs. Then a short timed lock against a held mutex must time out close to
+ * its deadline (not early, not much late). On Apple this drives the
+ * MTX_TIMED_WAKE path (wake on release, not 200 us polls); MTX_TIMED_WAKE=0
+ * runs the old poll.
+ * ========================================================================= */
+#define T8_THREADS 6
+#define T8_ITERS   4000
+typedef struct {
+    uint32_t mutex_id, cond_id;
+    LONG volatile inside;
+    long count;
+    LONG volatile timeouts;
+} t8_shared;
+
+static unsigned __stdcall t8_worker(void* p)
+{
+    t8_shared* sh = (t8_shared*)p;
+    uint32_t tid = alloc_tid(); t_tid = tid;
+    ppu_context ctx; ctx_init_for_thread(&ctx, tid);
+    uint32_t seed = g_seed ^ (tid * 0x9E3779B9u);
+    for (int i = 0; i < T8_ITERS; i++) {
+        int32_t rc = call2((int64_t(*)(ppu_context*))sys_mutex_lock, &ctx, sh->mutex_id, 2000000 /* 2 s */);
+        if (rc != CELL_OK) { InterlockedIncrement(&sh->timeouts); fail("test8", "timed lock rc=0x%08X", (unsigned)rc); return 1; }
+        if (InterlockedIncrement(&sh->inside) != 1) fail("test8", "two holders inside the mutex");
+        sh->count++;
+        uint32_t r = xorshift32(&seed);
+        if ((r & 1) == 0) {
+            InterlockedDecrement(&sh->inside);
+            rc = call2((int64_t(*)(ppu_context*))sys_cond_wait, &ctx, sh->cond_id, 50 + (r >> 28) * 10);
+            if (rc != CELL_OK && rc != (int32_t)CELL_ETIMEDOUT) fail("test8", "cond wait rc=0x%08X", (unsigned)rc);
+            if (InterlockedIncrement(&sh->inside) != 1) fail("test8", "two holders after cond wait");
+        }
+        if ((r & 6) == 0) call1((int64_t(*)(ppu_context*))sys_cond_signal, &ctx, sh->cond_id);
+        InterlockedDecrement(&sh->inside);
+        rc = call1((int64_t(*)(ppu_context*))sys_mutex_unlock, &ctx, sh->mutex_id);
+        if (rc != CELL_OK) { fail("test8", "unlock rc=0x%08X", (unsigned)rc); return 1; }
+    }
+    return 0;
+}
+
+static int test8_timed_mutex(void)
+{
+    const char* name = "test8_timed_mutex";
+    LONG before = g_fail_count;
+    ppu_context ctx; ctx_init_for_thread(&ctx, alloc_tid());
+    uint32_t mid_addr = guest_alloc(4);
+    int32_t rc = call2((int64_t(*)(ppu_context*))sys_mutex_create, &ctx, mid_addr, make_mutex_attr(SYS_SYNC_FIFO, 0));
+    if (rc != CELL_OK) { fail(name, "mutex_create rc=0x%08X", (unsigned)rc); return 1; }
+    uint32_t mid = read_be32(mid_addr);
+    uint32_t cid_addr = guest_alloc(4);
+    rc = call3((int64_t(*)(ppu_context*))sys_cond_create, &ctx, cid_addr, mid, 0);
+    if (rc != CELL_OK) { fail(name, "cond_create rc=0x%08X", (unsigned)rc); return 1; }
+
+    t8_shared sh; memset(&sh, 0, sizeof(sh));
+    sh.mutex_id = mid; sh.cond_id = read_be32(cid_addr);
+    ULONGLONG t0 = now_ms();
+    HANDLE th[T8_THREADS];
+    for (int i = 0; i < T8_THREADS; i++) th[i] = (HANDLE)_beginthreadex(NULL, 0, t8_worker, &sh, 0, NULL);
+    DWORD wr = WaitForMultipleObjects(T8_THREADS, th, TRUE, 60000);
+    if (wr == WAIT_TIMEOUT) fail(name, "threads never finished (hard hang)");
+    for (int i = 0; i < T8_THREADS; i++) CloseHandle(th[i]);
+    ULONGLONG t1 = now_ms();
+    if (sh.count != (long)T8_THREADS * T8_ITERS) fail(name, "count %ld, expected %ld", sh.count, (long)T8_THREADS * T8_ITERS);
+
+    /* A short timed lock against a held mutex times out near its deadline. */
+    rc = call2((int64_t(*)(ppu_context*))sys_mutex_lock, &ctx, mid, 0);
+    if (rc != CELL_OK) fail(name, "holder lock rc=0x%08X", (unsigned)rc);
+    struct { uint32_t mid; int32_t rc; ULONGLONG ms; } tw = { mid, 0, 0 };
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, t8_timeout_waiter, &tw, 0, NULL);
+    WaitForSingleObject(h, 5000);
+    CloseHandle(h);
+    call1((int64_t(*)(ppu_context*))sys_mutex_unlock, &ctx, mid);
+    if (tw.rc != (int32_t)CELL_ETIMEDOUT) fail(name, "short timed lock rc=0x%08X, expected ETIMEDOUT", (unsigned)tw.rc);
+    if (tw.ms < 19 || tw.ms > 400) fail(name, "20 ms timed lock took %llu ms", (unsigned long long)tw.ms);
+
+    call1((int64_t(*)(ppu_context*))sys_cond_destroy, &ctx, sh.cond_id);
+    call1((int64_t(*)(ppu_context*))sys_mutex_destroy, &ctx, mid);
+    int ok = (g_fail_count == before);
+    printf("[%s] threads=%d takes=%ld wall=%llums timeout_wait=%llums -> %s\n", name, T8_THREADS, sh.count,
+           (unsigned long long)(t1 - t0), (unsigned long long)tw.ms, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
     s_ms_base = GetTickCount64() - 1;
@@ -1625,11 +1727,12 @@ int main(int argc, char** argv)
     int rc5 = test5_rwlock_ownership();
     int rc6 = test6_recursive_mutex();
     int rc7 = test7_event_flags();
+    int rc8 = test8_timed_mutex();
 
     ULONGLONG total_ms = now_ms() - t_start;
     printf("=== total wall time: %llums ===\n", (unsigned long long)total_ms);
 
-    int failed = rc1a || rc1 || rc2 || rc3 || rc4 || rc5 || rc6 || rc7 || (g_fail_count != 0);
+    int failed = rc1a || rc1 || rc2 || rc3 || rc4 || rc5 || rc6 || rc7 || rc8 || (g_fail_count != 0);
     printf("=== RESULT: %s (fail_count=%ld) ===\n", failed ? "FAIL" : "PASS", (long)g_fail_count);
     return failed ? 1 : 0;
 }
