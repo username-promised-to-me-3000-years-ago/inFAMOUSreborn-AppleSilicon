@@ -2439,6 +2439,12 @@ static u32 s_eng_fcb_off, s_eng_fcb_bytes;
 
 /* What the bind_* calls have accumulated for the next draw. */
 static EngRecord s_eng_pending = { .umask = 0xFFFFu };   /* all units visited until the first bind */
+/* BIND_TEX_SAME: the last eng_bind_textures inputs (see there). */
+static struct {
+    int valid; u32 mask;
+    u32 tex[RSX_BE_MAX_TEXTURES];
+    rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES];
+} s_btm;
 static void eng_rec_units_forget(void);
 
 /* ---- encoder thread (Apple port) ------------------------------------------
@@ -3215,6 +3221,7 @@ static void eng_shutdown(void* user)
     s_eng_obj_count = s_eng_obj_free_count = 0;
     memset(s_eng_obj_retired, 0, sizeof s_eng_obj_retired);
     s_eng_pipe_count = s_eng_func_count = s_eng_samp_count = s_eng_view_count = 0;
+    s_btm.valid = 0;   /* BIND_TEX_SAME: sampler slots are gone */
     s_eng_rec_count = 0; eng_rec_units_forget();
     for (u32 i = 0; i < ENG_STAGE_RING; i++) {
         if (s_eng_ring[i].last_cb) [s_eng_ring[i].last_cb waitUntilCompleted];
@@ -4872,15 +4879,51 @@ static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
     s_eng_fcb_bytes = bytes;
 }
 
+/* BIND_TEX_SAME (RSX trim 7): the engine passes the same mask, handles and
+ * sampler descriptions as on the last call (consecutive draws of one
+ * material), so the unit loop would write the values already pending: the
+ * sampler slot of a description never changes once made (the table only
+ * grows; a description is added once). Not taken after a call where a used
+ * unit got no sampler slot (-1, table full), or after the engine's teardown.
+ * BIND_TEX_SAME=0: the loop every call (old); _PHASE; BIND_TEX_SAME_VERIFY=1
+ * runs the loop on every skip and compares. */
+static EngSw s_sw_btex = { "BIND_TEX_SAME", -2, -1 };
 static void eng_bind_textures(void* user, const u32* textures,
                               const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
     EngUnits* pu = &s_eng_pending.u;
+    const int memo = eng_sw(&s_sw_btex, 1);
+    if (memo && s_btm.valid && s_btm.mask == mask &&
+        !memcmp(s_btm.tex, textures, sizeof s_btm.tex) &&
+        !memcmp(s_btm.samp, samplers, sizeof s_btm.samp)) {
+        static int vf = -1;
+        if (__builtin_expect(vf < 0, 0)) {
+            const char* e = getenv("BIND_TEX_SAME_VERIFY"); vf = (e && *e) ? *e != '0' : 0;
+        }
+        if (__builtin_expect(vf, 0)) {
+            static u64 n, bad;
+            int d = 0; u32 used = 0;
+            for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+                const u32 t = ((mask >> u) & 1u) ? textures[u] : 0;
+                const int sl = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u]) : -1;
+                d |= pu->tex[u] != t || pu->samp[u] != sl;
+                used |= (u32)(t != 0 || sl >= 0) << u;
+            }
+            d |= s_eng_pending.umask != (u16)used;
+            ++n; if (d) ++bad;
+            if (n >= 1024u && (n & (n - 1u)) == 0)
+                fprintf(stderr, "[rsx metal] BIND_TEX_SAME_VERIFY: %llu checked, %llu differ\n",
+                        (unsigned long long)n, (unsigned long long)bad);
+        }
+        return;
+    }
     u32 diff = 0, used = 0;
+    int nok = 0;
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
         const u32 t = ((mask >> u) & 1u) ? textures[u] : 0;
         const int sl = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u]) : -1;
+        nok |= ((mask >> u) & 1u) && sl < 0;
         diff |= (pu->tex[u] ^ t) | (u32)(pu->samp[u] ^ sl);
         used |= (u32)(t != 0 || sl >= 0) << u;
         pu->tex[u]  = t;
@@ -4888,6 +4931,14 @@ static void eng_bind_textures(void* user, const u32* textures,
     }
     s_eng_pending.umask = (u16)used;
     if (diff) s_eng_units_dirty = 1;
+    if (memo) {
+        s_btm.valid = !nok;
+        s_btm.mask = mask;
+        memcpy(s_btm.tex, textures, sizeof s_btm.tex);
+        memcpy(s_btm.samp, samplers, sizeof s_btm.samp);
+    } else {
+        s_btm.valid = 0;
+    }
 }
 
 static void eng_bind_vertex_textures(void* user, const u32* textures,
