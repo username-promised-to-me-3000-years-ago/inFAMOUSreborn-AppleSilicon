@@ -2359,6 +2359,17 @@ typedef enum {
     ENG_REC_COPY
 } EngRecKind;
 
+/* A draw's texture units: fragment then vertex, handles and sampler slots. */
+typedef struct {
+    u32 tex[RSX_BE_MAX_TEXTURES];
+    int samp[RSX_BE_MAX_TEXTURES];
+    u32 vtex[RSX_BE_MAX_VERTEX_TEXTURES];
+    int vsamp[RSX_BE_MAX_VERTEX_TEXTURES];
+} EngUnits;
+
+/* Field order: what a draw reads first (the head, up to `u`), then its units,
+ * then what only clear / resolve / copy records read. REC_UNITS copies only
+ * the head of a draw whose units did not change (see eng_rec_draw_fill). */
 typedef struct {
     EngRecKind kind;
     /* The colour targets a draw writes, A first, and how many of them; a
@@ -2368,28 +2379,34 @@ typedef struct {
     u32 depth;
     u32 pipeline;
     MTLPrimitiveType topology;
+    /* Draw: the units it binds, its own `u` or an earlier record's of the
+     * same record buffer and commit (REC_UNITS). NULL in other records. */
+    const EngUnits* units;
     u32 vb_off, stride, vertex_count;
     u32 ib_off, index_count;
     u32 vs_cb_off, vs_cb_bytes;
     u32 ps_cb_off, ps_cb_bytes;
-    u32 tex[RSX_BE_MAX_TEXTURES];
-    int samp[RSX_BE_MAX_TEXTURES];
-    u32 vtex[RSX_BE_MAX_VERTEX_TEXTURES];
-    int vsamp[RSX_BE_MAX_VERTEX_TEXTURES];
     float vp[4];
     u32   sc[4];
     u32   stencil_ref;
+    u8    arena;                /* draw: vb_off/ib_off are in s_eng_arena, not the stage */
+    u8    clear_stencil;
+    EngUnits u;
     float clear_rgba[4];
     u32   clear_flags;
     float clear_depth;
-    u8    clear_stencil;
     u32   resolve_dst;          /* ENG_REC_DEPTH_RESOLVE target texture */
     u32   resolve_color;        /* 1: the A8R8G8B8 colour copy, not R32F */
     u32   copy_src;             /* ENG_REC_COPY: copy_src -> resolve_dst */
-    u8    arena;                /* draw: vb_off/ib_off are in s_eng_arena, not the stage */
 } EngRecord;
 
-static EngRecord s_eng_rec0[ENG_MAX_RECORDS];
+/* The units a record binds (a record without units reads its own, zeroed). */
+static inline const EngUnits* eng_rec_u(const EngRecord* r)
+{
+    return r->units ? r->units : &r->u;
+}
+
+static EngRecord s_eng_rec0[ENG_MAX_RECORDS] __attribute__((aligned(64)));
 static EngRecord* s_eng_rec = s_eng_rec0;   /* the buffer being recorded */
 static u32 s_eng_rec_count;
 static u32 s_eng_dropped;
@@ -2421,6 +2438,7 @@ static u32 s_eng_fcb_off, s_eng_fcb_bytes;
 
 /* What the bind_* calls have accumulated for the next draw. */
 static EngRecord s_eng_pending;
+static void eng_rec_units_forget(void);
 
 /* ---- encoder thread (Apple port) ------------------------------------------
  * PS3RECOMP_METAL_ENC_THREAD=1 moves the Metal side of each commit -- the
@@ -3196,7 +3214,7 @@ static void eng_shutdown(void* user)
     s_eng_obj_count = s_eng_obj_free_count = 0;
     memset(s_eng_obj_retired, 0, sizeof s_eng_obj_retired);
     s_eng_pipe_count = s_eng_func_count = s_eng_samp_count = s_eng_view_count = 0;
-    s_eng_rec_count = 0;
+    s_eng_rec_count = 0; eng_rec_units_forget();
     for (u32 i = 0; i < ENG_STAGE_RING; i++) {
         if (s_eng_ring[i].last_cb) [s_eng_ring[i].last_cb waitUntilCompleted];
         s_eng_ring[i].last_cb = nil;
@@ -4620,7 +4638,53 @@ static void eng_pipeline_release(void* user, u32 pipeline)
 static EngSw s_sw_fcb      = { "FCB_DEDUP", -2, -1 };
 static EngSw s_sw_tex_same = { "ENC_TEX_SAME", -2, -1 };
 static EngSw s_sw_vb_base  = { "ENC_VB_BASE", -2, -1 };
+static EngSw s_sw_rec_units = { "REC_UNITS", -2, -1 };
 static int eng_vb_base_ok(void);
+
+/* REC_UNITS (RSX trim 6): a draw record was a copy of the whole pending
+ * record (320 bytes; memmove ~2.4% of the Mac RSX thread, the record buffer
+ * a 5-10 MB write stream a frame). The texture units (160 bytes) change for
+ * far fewer draws than they are copied for. A draw whose units equal the
+ * last ones recorded in this record buffer and commit copies only the head
+ * of the pending record and points at that earlier record's units; the
+ * encoder reads the units through the pointer. The record buffer is only
+ * reused after it is encoded, and every reset of it forgets the earlier
+ * record (eng_rec_units_forget). s_eng_units_dirty is set by any bind that
+ * changes a unit value. REC_UNITS=0: every draw copies the whole record (old
+ * path); REC_UNITS_PHASE=0|1 (A/B test); REC_UNITS_VERIFY=1 compares the
+ * pending units with the pointed-at ones on every head-only draw and logs
+ * "N checked, M differ" (M must be 0). */
+static int s_eng_units_dirty = 1;
+static const EngUnits* s_eng_units_ref;     /* last full record's units, this buffer */
+static void eng_rec_units_forget(void) { s_eng_units_ref = NULL; }
+static int eng_rec_units_verify_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("REC_UNITS_VERIFY"); v = (e && *e) ? *e != '0' : 0; }
+    return v;
+}
+static inline EngRecord* eng_rec_draw_fill(void)
+{
+    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
+    if (eng_sw(&s_sw_rec_units, 1) && !s_eng_units_dirty && s_eng_units_ref) {
+        memcpy(r, &s_eng_pending, offsetof(EngRecord, u));
+        r->units = s_eng_units_ref;
+        if (__builtin_expect(eng_rec_units_verify_on(), 0)) {
+            static u64 n, bad;
+            ++n;
+            if (memcmp(&s_eng_pending.u, s_eng_units_ref, sizeof(EngUnits)) != 0) ++bad;
+            if (n >= 1024u && (n & (n - 1u)) == 0)
+                fprintf(stderr, "[rsx metal] REC_UNITS_VERIFY: %llu checked, %llu differ\n",
+                        (unsigned long long)n, (unsigned long long)bad);
+        }
+        return r;
+    }
+    *r = s_eng_pending;
+    r->units = &r->u;
+    s_eng_units_ref = &r->u;
+    s_eng_units_dirty = 0;
+    return r;
+}
 
 static int eng_sampler_slot(const rsx_be_sampler_desc* d)
 {
@@ -4802,20 +4866,32 @@ static void eng_bind_textures(void* user, const u32* textures,
                               const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
+    EngUnits* pu = &s_eng_pending.u;
+    u32 diff = 0;
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
-        s_eng_pending.tex[u]  = ((mask >> u) & 1u) ? textures[u] : 0;
-        s_eng_pending.samp[u] = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u]) : -1;
+        const u32 t = ((mask >> u) & 1u) ? textures[u] : 0;
+        const int sl = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u]) : -1;
+        diff |= (pu->tex[u] ^ t) | (u32)(pu->samp[u] ^ sl);
+        pu->tex[u]  = t;
+        pu->samp[u] = sl;
     }
+    if (diff) s_eng_units_dirty = 1;
 }
 
 static void eng_bind_vertex_textures(void* user, const u32* textures,
                                      const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
+    EngUnits* pu = &s_eng_pending.u;
+    u32 diff = 0;
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
-        s_eng_pending.vtex[u]  = ((mask >> u) & 1u) ? textures[u] : 0;
-        s_eng_pending.vsamp[u] = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u]) : -1;
+        const u32 t = ((mask >> u) & 1u) ? textures[u] : 0;
+        const int sl = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u]) : -1;
+        diff |= (pu->vtex[u] ^ t) | (u32)(pu->vsamp[u] ^ sl);
+        pu->vtex[u]  = t;
+        pu->vsamp[u] = sl;
     }
+    if (diff) s_eng_units_dirty = 1;
 }
 
 static void eng_set_viewport(void* user, float x, float y, float w, float h)
@@ -4855,8 +4931,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
         !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off))
         return;
 
-    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
-    *r = s_eng_pending;
+    EngRecord* r = eng_rec_draw_fill();
     r->kind         = ENG_REC_DRAW;
     r->topology     = topo_to_metal(topology);
     r->vb_off       = vb_off;
@@ -4929,8 +5004,7 @@ static void eng_draw_arena(void* user, rsx_topology topology, u64 vb_pos, u32 ve
     (void)user;
     if (!vertex_count || !stride || !s_eng_arena) return;
     if (!eng_rec_room()) { s_eng_dropped++; return; }
-    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
-    *r = s_eng_pending;
+    EngRecord* r = eng_rec_draw_fill();
     r->kind         = ENG_REC_DRAW;
     r->topology     = topo_to_metal(topology);
     r->vb_off       = (u32)(vb_pos % s_eng_arena_size);
@@ -5006,13 +5080,6 @@ typedef struct {
  * setVertexBufferOffset per draw. eng_draw also starts staged vertices on a
  * multiple of the stride, so every staged draw binds offset 0 (memo hits keep
  * their arena offsets). ENC_VB_BASE=0: offset per draw, no padding. */
-#define ENG_REC_UNITS_OFF   offsetof(EngRecord, tex)
-#define ENG_REC_UNITS_BYTES (offsetof(EngRecord, vsamp) + sizeof(((EngRecord*)0)->vsamp) - \
-                             offsetof(EngRecord, tex))
-_Static_assert(offsetof(EngRecord, samp)  == offsetof(EngRecord, tex)  + sizeof(((EngRecord*)0)->tex) &&
-               offsetof(EngRecord, vtex)  == offsetof(EngRecord, samp) + sizeof(((EngRecord*)0)->samp) &&
-               offsetof(EngRecord, vsamp) == offsetof(EngRecord, vtex) + sizeof(((EngRecord*)0)->vtex),
-               "ENC_TEX_SAME compares tex..vsamp as one block");
 static int eng_vb_base_ok(void)
 {
     static int ok = -1;
@@ -5067,7 +5134,8 @@ static void eng_rtf_draw(const EngRecord* r)
 {
     const u32 n = __atomic_load_n(&s_eng_obj_count, __ATOMIC_RELAXED);
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES + RSX_BE_MAX_VERTEX_TEXTURES; u++) {
-        u32 h = u < RSX_BE_MAX_TEXTURES ? r->tex[u] : r->vtex[u - RSX_BE_MAX_TEXTURES];
+        u32 h = u < RSX_BE_MAX_TEXTURES ? eng_rec_u(r)->tex[u]
+                                        : eng_rec_u(r)->vtex[u - RSX_BE_MAX_TEXTURES];
         if (!h || h > n) continue;
         if (s_eng_view_parent[h - 1]) h = s_eng_view_parent[h - 1];
         if (s_eng_obj_fresh[h - 1]) s_rtf_samp[s_eng_obj_fresh[h - 1]]++;
@@ -5145,32 +5213,34 @@ static void eng_encode_draw(__unsafe_unretained id<MTLRenderCommandEncoder> enc,
             st->fcb_off = r->ps_cb_off;
         }
     }
-    if (!st->tex_same || !st->last ||
-        memcmp((const u8*)st->last + ENG_REC_UNITS_OFF, (const u8*)r + ENG_REC_UNITS_OFF,
-               ENG_REC_UNITS_BYTES) != 0) {
+    /* Units shared through REC_UNITS are one block: equal without a compare. */
+    const EngUnits* ru = eng_rec_u(r);
+    const EngUnits* lu = st->last ? eng_rec_u(st->last) : NULL;
+    if (!st->tex_same || !lu ||
+        (lu != ru && memcmp(lu, ru, sizeof *ru) != 0)) {
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
-        const void* tp = eng_obj_enc_raw(r->tex[u]);
+        const void* tp = eng_obj_enc_raw(ru->tex[u]);
         if (!tp) tp = (__bridge const void*)s_null_tex;
         if (st->ftex[u] != tp) {
             [enc setFragmentTexture:(__bridge id<MTLTexture>)tp atIndex:(NSUInteger)u];
             st->ftex[u] = tp;
         }
         __unsafe_unretained id<MTLSamplerState> sm =
-            r->samp[u] >= 0 ? s_eng_samp[r->samp[u]].samp : s_default_sampler;
+            ru->samp[u] >= 0 ? s_eng_samp[ru->samp[u]].samp : s_default_sampler;
         const void* sp = (__bridge const void*)sm;
         if (st->fsamp[u] != sp) {
             [enc setFragmentSamplerState:sm atIndex:(NSUInteger)u]; st->fsamp[u] = sp;
         }
     }
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
-        const void* tp = eng_obj_enc_raw(r->vtex[u]);
+        const void* tp = eng_obj_enc_raw(ru->vtex[u]);
         if (!tp) tp = (__bridge const void*)s_null_tex;
         if (st->vtex[u] != tp) {
             [enc setVertexTexture:(__bridge id<MTLTexture>)tp atIndex:MTL_VTEX_INDEX(u)];
             st->vtex[u] = tp;
         }
         __unsafe_unretained id<MTLSamplerState> sm =
-            r->vsamp[u] >= 0 ? s_eng_samp[r->vsamp[u]].samp : s_default_sampler;
+            ru->vsamp[u] >= 0 ? s_eng_samp[ru->vsamp[u]].samp : s_default_sampler;
         const void* sp = (__bridge const void*)sm;
         if (st->vsamp[u] != sp) {
             [enc setVertexSamplerState:sm atIndex:MTL_VSAMP_INDEX(u)]; st->vsamp[u] = sp;
@@ -5180,16 +5250,16 @@ static void eng_encode_draw(__unsafe_unretained id<MTLRenderCommandEncoder> enc,
         static u64 n, bad;
         int d = 0;
         for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
-            const void* tp = eng_obj_enc_raw(r->tex[u]);
+            const void* tp = eng_obj_enc_raw(ru->tex[u]);
             if (!tp) tp = (__bridge const void*)s_null_tex;
-            const void* sp = (__bridge const void*)(r->samp[u] >= 0 ? s_eng_samp[r->samp[u]].samp
+            const void* sp = (__bridge const void*)(ru->samp[u] >= 0 ? s_eng_samp[ru->samp[u]].samp
                                                                      : s_default_sampler);
             d |= st->ftex[u] != tp || st->fsamp[u] != sp;
         }
         for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
-            const void* tp = eng_obj_enc_raw(r->vtex[u]);
+            const void* tp = eng_obj_enc_raw(ru->vtex[u]);
             if (!tp) tp = (__bridge const void*)s_null_tex;
-            const void* sp = (__bridge const void*)(r->vsamp[u] >= 0 ? s_eng_samp[r->vsamp[u]].samp
+            const void* sp = (__bridge const void*)(ru->vsamp[u] >= 0 ? s_eng_samp[ru->vsamp[u]].samp
                                                                       : s_default_sampler);
             d |= st->vtex[u] != tp || st->vsamp[u] != sp;
         }
@@ -5346,7 +5416,7 @@ static void eng_pass_dump(const EngRecord* recs, u32 first, u32 end, u32 pass,
             if (f == nfp && nfp < 8) fp[nfp++] = p->fph;
         }
         for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
-            const u32 h = r->tex[u];
+            const u32 h = eng_rec_u(r)->tex[u];
             if (!h) continue;
             u32 k = 0;
             while (k < ntx && tx[k] != h) k++;
@@ -6167,7 +6237,7 @@ static void eng_commit_async(id<MTLTexture> present_dst, int nowait)
                 s_eng_dropped, ENG_MAX_RECORDS);
         s_eng_dropped = 0;
     }
-    s_eng_rec_count  = 0;
+    s_eng_rec_count  = 0; eng_rec_units_forget();
     s_eng_rec_minpos = UINT64_MAX;
     s_eng_stage_used = 0;
     s_eng_vcb_valid  = 0;
@@ -6253,7 +6323,7 @@ static void eng_encode_and_commit_ex(id<MTLTexture> present_dst, int nowait)
                     s_eng_dropped, ENG_MAX_RECORDS);
             s_eng_dropped = 0;
         }
-        s_eng_rec_count  = 0;
+        s_eng_rec_count  = 0; eng_rec_units_forget();
         s_eng_rec_minpos = UINT64_MAX;
         s_eng_stage_used = 0;
         s_eng_vcb_valid  = 0;
