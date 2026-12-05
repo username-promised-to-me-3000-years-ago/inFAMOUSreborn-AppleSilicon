@@ -4,6 +4,13 @@ Read this first every session. Newest entry on top.
 
 ## Now
 
+- **Latest (12-05):** see entry "2026-12-05 (night)".
+  - M5: 3D brightness fixed (`TXF_ALPHA`), grey ring fixed (`MRT_MASKS`).
+    Golden scenes match RPCS3 by eye. More scenes in progress.
+  - M6: TSAN clean on sync code (sync_stress, lwsync_stress). 30 min iPad soak: no crash.
+  - Speed: SPU merge chains (default), CPU trims rounds 2–3 (exact).
+  - Open: iPad headroom falls ~12 MB/min in long play (`IOS_MEM_DETAIL=1`).
+  - Needs the user's OK (Windows): D3D12 BIASED alpha expand, event-flag timed wait.
 - **End-user release:** v0.1.1 is on GitHub (11-15, IPA + Mac zip, user's
   choice; v0.1.0 release deleted; see entries "Release v0.1.1" and
   "First GitHub release"). Prebuilt Mac app and iPad .ipa with no game
@@ -114,7 +121,7 @@ Read this first every session. Newest entry on top.
   Space, Esc pause). See entry "Mac keyboard + mouse controls".
 - Still needs the user: real taps on the touch pad, a real controller,
   and a real keyboard + mouse on the Mac (pointer hold, focus).
-- M5 is **parked**: 3D is still too bright on near surfaces. Audio is
+- M5 (old note, 11-15): 3D was too bright on near surfaces (fixed 12-05, `TXF_ALPHA`). Audio is
   now clean (it was choppy only because the game ran slow).
   Open items are in the M5 entry below.
 - Run the static speed test with `$WORK_DIR/tools/prof.sh` and a
