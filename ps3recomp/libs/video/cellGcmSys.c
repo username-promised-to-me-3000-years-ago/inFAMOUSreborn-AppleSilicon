@@ -1918,6 +1918,83 @@ static inline int gcm_state_word(rsx_state* st, u32 m, u32 d)
 static rsx_state s_state;
 static int  s_inited = 0;
 
+#if defined(__APPLE__)
+/* MSL_LOOKAHEAD (Apple; rsx_draw_engine.c): a read-only walk of the words
+ * between get and the latest put, so the draw engine can see which shader
+ * programs the rest of the published frame binds and have them made off this
+ * thread. It follows JUMP / CALL / RET as the walker does and feeds each
+ * method word the walker would hand the engine; it writes nothing (a
+ * semaphore release is not done here, an acquire is not waited for) and
+ * stops at a park, an unmapped offset, a word it does not know or the
+ * budget. Constant-upload and inline-array data are skipped (no program
+ * reads them). Runs on the walker's thread, from inside a draw, so get is
+ * the header of the block that holds that draw: that block is skipped. */
+static u32 gcm_fifo_scan_ahead(void (*word)(void* user, u32 method, u32 arg),
+                               void* user, u32 max_words, u32* out_put)
+{
+    extern uint8_t* vm_base;
+    const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
+#if defined(__aarch64__)
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);   /* the words behind put, as the walker */
+#endif
+    if (out_put) *out_put = put;
+    u32 get = s_fifo_getoff, call = s_fifo_calloff, fed = 0, steps = 0;
+    int first = 1;
+    while (get != put && fed < max_words && steps++ < (1u << 20)) {
+        const u32 ea = gcm_io2ea(get);
+        if (!ea) break;
+        const u32 w = vm_read32(ea);
+        const u32 type = w >> 29;
+        if ((w & 0xFFFFFF00u) == GCM_FLIP_NOTE || (w & 0xFFFF0000u) == 0xFEAD0000u) {
+            get += 4; first = 0; continue;
+        }
+        if (type == 1) {
+            const u32 tgt = w & 0x1FFFFFFCu;
+            if (tgt == get || !gcm_io2ea(tgt)) break;
+            get = tgt; first = 0; continue;
+        }
+        if ((w & 3) == 2) {
+            const u32 tgt = w & 0x1FFFFFFCu;
+            if (!gcm_io2ea(tgt)) break;
+            call = get + 4; get = tgt; first = 0; continue;
+        }
+        if (w == 0x00020000u) {
+            if (!call) break;
+            get = call; call = 0; first = 0; continue;
+        }
+        if (type != 0 && type != 2) { get += 4; first = 0; continue; }
+        const u32 count = (w >> 18) & 0x7FF, method = w & 0x1FFCu, subch = (w >> 13) & 7;
+        const u32 next = get + 4u + count * 4u;
+        if (first) { first = 0; get = next; continue; }
+        if (!count ||
+            (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) ||
+            (subch == 7 && method == 0x0B00u) ||
+            (type == 0 && subch == 0 && method >= 0x1EFCu && method + 4u * (count - 1u) < 0x1F80u) ||
+            (type == 2 && method == 0x1818u)) {
+            get = next; continue;
+        }
+        const u32 io0 = get + 4u, io1 = get + 4u * count;
+        const u32 ea0 = gcm_io2ea(io0);
+        const int direct = ea0 && (io0 >> 20) == (io1 >> 20);
+        for (u32 i = 0; i < count; i++) {
+            const u32 m = (type == 0) ? method + 4u * i : method;
+            u32 d;
+            if (direct) {
+                d = gcm_read_be32_direct(vm_base + ea0 + 4u * i);
+            } else {
+                const u32 dea = gcm_io2ea(io0 + 4u * i);
+                if (!dea) break;
+                d = vm_read32(dea);
+            }
+            word(user, (subch << 13) | m, d);
+            fed++;
+        }
+        get = next;
+    }
+    return fed;
+}
+#endif
+
 static void gcm_rsx_process_fifo_unlocked(void)
 {
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
@@ -1942,6 +2019,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * by s_gcm_ctx_out_ea, which stays 0 on that path. */
     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
     if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+#if defined(__APPLE__)
+    { static int s_scan_reg = 0;   /* MSL_LOOKAHEAD: the engine's look at the FIFO ahead */
+      if (__builtin_expect(!s_scan_reg, 0)) { s_scan_reg = 1; rsx_draw_engine_set_fifo_scanner(gcm_fifo_scan_ahead); } }
+#endif
 
     /* Walk the FIFO exactly like the RSX: chase the guest-written `put` (an IO
      * offset in the control register), decoding method headers and following

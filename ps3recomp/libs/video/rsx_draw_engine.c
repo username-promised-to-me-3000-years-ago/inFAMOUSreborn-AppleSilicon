@@ -2274,16 +2274,17 @@ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
 
 /* ---- pipelines ----------------------------------------------------------- */
 
-static u32 eng_vtex_mask(void)
+static u32 eng_vtex_mask_of(const rsx_dispatch* r)
 {
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
         rsx_dsp_vertex_texture vt;
-        rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
+        rsx_dsp_get_vertex_texture(r, u, &vt);
         if (vt.enabled && vt.width && vt.height) mask |= 1u << u;
     }
     return mask;
 }
+static u32 eng_vtex_mask(void) { return eng_vtex_mask_of(&g.rsx); }
 
 /* PROG_MEMO: what the per-draw program scans derive from the program bytes --
  * the fragment program's size, texture mask and structure hash, the vertex
@@ -2651,6 +2652,299 @@ static u64 eng_fp_struct_hash(const u8* uc, u32 max_bytes, u64 seed)
     return 0;
 }
 
+/* The guest pair's HLSL, as a pipeline is made from it: the two decompiles
+ * and the fragment rewrites (alpha test, shadow compare, texture expand,
+ * WPOS scale, depth bounds), in that order. expect_nconst: the fragment
+ * program's constant count from rsx_fp_collect_constants_lean (another count
+ * fails the program), or ~0u for no check. quiet: none of the logs (the
+ * MSL_LOOKAHEAD guesses). *out_vi / *out_fi > 0: usable. */
+static void eng_guest_hlsl(const u8* vp_uc, u32 vp_instrs, const u8* fp_uc, u32 fp_size,
+                           u32 fp_ctrl, u32 cube_mask, u32 vtex_mask, u32 in_mask,
+                           u32 alpha_test, u32 alpha_func, u32 shkey, u32 texk, u32 dbt,
+                           u32 expect_nconst, int quiet,
+                           char* vs, size_t vs_cap, char* ps, size_t ps_cap,
+                           u32* out_nconst, int* out_vi, int* out_fi)
+{
+    u32 nconst = 0;
+    const int vi = rsx_vp_decompile_compact_ex(vp_uc, vp_instrs * 16u, vtex_mask,
+                                               in_mask, vs, vs_cap);
+    int fi = rsx_fp_decompile_buffered_ex(fp_uc, fp_size, fp_ctrl, cube_mask,
+                                          ps, ps_cap, &nconst);
+    if (fi > 0 && expect_nconst != ~0u && nconst != expect_nconst) fi = -1;
+    if (fi > 0 && alpha_test &&
+        rsx_fp_apply_alpha_test_buffered(ps, ps_cap, alpha_func) < 0)
+        fi = -1;
+    if (fi > 0 && shkey) eng_fp_sun_ndl_clamp(ps, ps_cap);
+    if (fi > 0 && shkey && eng_fp_shadow_rewrite(ps, ps_cap, shkey) < 0)
+        fi = -1;
+    if (fi > 0 && texk) {
+        const int nx = eng_fp_txf_rewrite(ps, ps_cap, texk);
+        if (nx < 0) fi = -1;
+        static u32 logs = 0;
+        if (!quiet && (logs < 12 || nx < 0)) {
+            logs++;
+            fprintf(stderr, "[rsx engine] TEX_XF: %d sample(s) wrapped (unit modes 0x%04X)\n", nx, texk);
+        }
+    }
+#if defined(__APPLE__)
+    if (fi > 0 && rsx_engine_render_scaled()) {
+        const int r = eng_fp_wpos_rewrite(ps, ps_cap);
+        if (r < 0) fi = -1;
+        static u32 logs = 0;
+        if (!quiet && r && (logs < 8 || r < 0)) {
+            logs++;
+            fprintf(stderr, "[rsx engine] RENDER_SCALE: fragment WPOS %s\n",
+                    r < 0 ? "NOT rewritten (program dropped)" : "scaled to guest pixels");
+        }
+    }
+#endif
+    /* A failed insert keeps the draw, untested, as before this switch. */
+    if (fi > 0 && dbt) {
+        const int r = eng_fp_dbt_rewrite(ps, ps_cap, cube_mask);
+        static u32 logs = 0;
+        if (!quiet && (logs < 6 || r < 0)) {
+            logs++;
+            fprintf(stderr, "[rsx engine] DEPTH_BOUNDS: test %s in the fragment program\n",
+                    r < 0 ? "NOT inserted" : "inserted");
+        }
+    }
+    *out_nconst = nconst;
+    *out_vi = vi;
+    *out_fi = fi;
+}
+
+#if defined(__APPLE__)
+/* MSL_LOOKAHEAD (Apple, default on; MSL_LOOKAHEAD=0 = old path): a new guest
+ * shader is made on this thread (HLSL -> MSL, then the Metal compile), and a
+ * cold start meets ~180 of them at the first cutscene, one after the other:
+ * the iPhone's frame clock stood ~10 s there. When a pipeline here needs a
+ * function the backend does not have yet, the FIFO words the game has already
+ * published past this draw (cellGcmSys.c gcm_fifo_scan_ahead) are run through
+ * a copy of the register file; at each draw end in it the HLSL that draw's
+ * pipeline would need is built exactly as eng_pipeline_get builds it, from
+ * the copy's registers, and each pair not met before goes to the backend
+ * (shader_prefetch), which makes the functions on worker threads. A guess is
+ * only a hint: the backend hands a pipeline a worker's function only for the
+ * same HLSL text (byte for byte), so a wrong guess costs CPU, never a pixel.
+ * One scan per put the game publishes. Logs [lookahead]. */
+static rsx_fifo_scan_fn s_la_scan;
+void rsx_draw_engine_set_fifo_scanner(rsx_fifo_scan_fn fn) { s_la_scan = fn; }
+
+#define ENG_LA_SEEN      16384u       /* pairs met (by eng_la_key) */
+#define ENG_LA_MEMO      1024u        /* per scan: program spans by address */
+#define ENG_LA_MAX_WORDS (1u << 20)
+#define ENG_LA_MAX_BUILD 384u         /* HLSL pairs built per scan */
+static int  s_la_on = -1;
+static u64  s_la_seen[ENG_LA_SEEN];
+static u32  s_la_seen_n;
+static rsx_dispatch* s_la_dsp;
+static u32  s_la_put, s_la_have_put, s_la_built_now;
+static char s_la_vs[256 * 1024], s_la_ps[256 * 1024];
+typedef struct {
+    u32 vstart, vinstrs, floc, foff, fsize, ok;
+    u64 vhash, fhash;                 /* XXH3 of the vertex words; struct hash of the fragment */
+    u32 in_mask, tex_mask;
+    const u8* fp;
+} eng_la_memo;
+static eng_la_memo s_la_memo[ENG_LA_MEMO];
+static u32 s_la_memo_gen[ENG_LA_MEMO], s_la_gen;
+static struct {
+    u64 scans, words, draws, fresh, built, failed, sent, skip_put;
+    double ms, ms_max;
+} s_la_st;
+
+static int eng_la_on(void)
+{
+    if (__builtin_expect(s_la_on < 0, 0)) {
+        s_la_on = eng_env_flag("MSL_LOOKAHEAD", 1);
+        fprintf(stderr, "[lookahead] FIFO shader lookahead %s (MSL_LOOKAHEAD)\n",
+                s_la_on ? "on" : "off");
+    }
+    return s_la_on && s_la_scan;
+}
+
+static double eng_la_ms(void)
+{
+    struct timespec ts;
+    ps3_host_mono_ts(&ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
+}
+
+/* Everything the pair's HLSL is made from (eng_guest_hlsl's inputs): the
+ * vertex program's words, the fragment program's structure (the constants
+ * are not in its HLSL) and the small fields. */
+static u64 eng_la_key_h(u64 vhash, u64 fhash, u32 fp_ctrl, u32 cube_mask, u32 vtex_mask,
+                        u32 in_mask, u32 alpha_test, u32 alpha_func, u32 shkey, u32 texk,
+                        u32 dbt)
+{
+    const u32 kw[10] = { fp_ctrl, cube_mask, vtex_mask, in_mask, alpha_test ? 1u : 0u,
+                         alpha_test ? alpha_func : 0u, shkey, texk, dbt,
+                         (u32)rsx_engine_render_scaled() };
+    const u64 k = XXH3_64bits_withSeed(kw, sizeof kw, vhash ^ (fhash * 0x9E3779B97F4A7C15ull));
+    return k ? k : 1u;
+}
+static u64 eng_la_key(const u8* vp_uc, u32 vp_instrs, const u8* fp_uc, u32 fp_size,
+                      u32 fp_ctrl, u32 cube_mask, u32 vtex_mask, u32 in_mask,
+                      u32 alpha_test, u32 alpha_func, u32 shkey, u32 texk, u32 dbt)
+{
+    const u64 vh = XXH3_64bits_withSeed(vp_uc, (size_t)vp_instrs * 16u, 0x4C41u);
+    const u64 fh = eng_fp_struct_hash(fp_uc, fp_size, 0x4C41u);
+    return eng_la_key_h(vh, fh, fp_ctrl, cube_mask, vtex_mask, in_mask, alpha_test,
+                        alpha_func, shkey, texk, dbt);
+}
+/* 1 when the key was new (and is now in). */
+static int eng_la_seen_add(u64 k)
+{
+    if (s_la_seen_n >= ENG_LA_SEEN * 3u / 4u) {
+        memset(s_la_seen, 0, sizeof s_la_seen);
+        s_la_seen_n = 0;
+    }
+    for (u32 i = (u32)(k ^ (k >> 31)) & (ENG_LA_SEEN - 1u);; i = (i + 1u) & (ENG_LA_SEEN - 1u)) {
+        if (s_la_seen[i] == k) return 0;
+        if (!s_la_seen[i]) { s_la_seen[i] = k; s_la_seen_n++; return 1; }
+    }
+}
+
+/* The copy's programs at a draw end: what eng_guest_programs_scan,
+ * eng_vertex_layout and eng_fp_tex_mask read, memoised per scan by address
+ * (the bytes are not read twice in one scan). */
+static const eng_la_memo* eng_la_programs(const rsx_dispatch* r, const u8** out_vp)
+{
+    const u32 start = rsx_dsp_vp_start(r);
+    if (start >= RSX_DSP_VP_INSTR || !rsx_dsp_reg(r, 0x08E4)) return NULL;
+    u32 floc = 0;
+    const u32 foff = rsx_dsp_fragment_program(r, &floc);
+    *out_vp = (const u8*)(r->vp + start * 4);
+    const u32 slot = ((start * 2654435761u) ^ (foff * 40503u) ^ floc) & (ENG_LA_MEMO - 1u);
+    eng_la_memo* m = &s_la_memo[slot];
+    if (s_la_memo_gen[slot] == s_la_gen && m->vstart == start && m->floc == floc && m->foff == foff)
+        return m->ok ? m : NULL;
+    s_la_memo_gen[slot] = s_la_gen;
+    memset(m, 0, sizeof *m);
+    m->vstart = start; m->floc = floc; m->foff = foff;
+    m->vinstrs = rsx_vp_program_size_instrs(*out_vp, (RSX_DSP_VP_INSTR - start) * 16u);
+    const u8* fp = eng_guest_ptr(NULL, floc, foff, 16);
+    m->fsize = fp ? rsx_fp_program_size(fp, ENG_FP_MAX_BYTES) : 0;
+    fp = m->fsize ? eng_guest_ptr(NULL, floc, foff, m->fsize) : NULL;
+    if (!m->vinstrs || !fp) return NULL;
+    m->fp = fp;
+    m->in_mask = 0xFFFFu;
+    rsx_vp_input_analysis an = { 0xFFFFu, 0 };
+    if (rsx_vp_analyze_inputs(*out_vp, m->vinstrs * 16u, &an) == (int)m->vinstrs &&
+        an.exact && an.input_mask)
+        m->in_mask = an.input_mask;
+    m->tex_mask = rsx_fp_texture_mask(fp, m->fsize);
+    m->vhash = XXH3_64bits_withSeed(*out_vp, (size_t)m->vinstrs * 16u, 0x4C41u);
+    m->fhash = eng_fp_struct_hash(fp, m->fsize, 0x4C41u);
+    m->ok = m->fhash != 0;
+    return m->ok ? m : NULL;
+}
+
+/* A draw end in the copy: the pair that draw's pipeline would be made from. */
+static void eng_la_end(void* user, const rsx_dispatch* r)
+{
+    (void)user;
+    s_la_st.draws++;
+    if (s_la_built_now >= ENG_LA_MAX_BUILD) return;
+    const u8* vp_uc = NULL;
+    const eng_la_memo* m = eng_la_programs(r, &vp_uc);
+    if (!m) return;
+    /* sink_bind_textures' keys for the units the program samples. The
+     * shadow key takes the snapshot form when a depth target lives at the
+     * unit's address (the draw itself may still be testing against it). */
+    u32 cube_mask = 0, texk = 0, shkey = 0;
+    for (u32 rem = m->tex_mask & 0xFFFFu; rem; rem &= rem - 1u) {
+        const u32 u = (u32)__builtin_ctz(rem);
+        if (!(rsx_dsp_reg(r, 0x1A0Cu + u * 0x20u) >> 31)) continue;
+        rsx_dsp_texture t;
+        rsx_dsp_get_texture(r, u, &t);
+        if (!t.enabled) continue;
+        if (t.cubemap && t.width && t.width == t.height) cube_mask |= 1u << u;
+        if (u < 8) {
+            texk |= eng_tex_xf_mode(u, &t) << (2 * u);
+            if (((texk >> (2 * u)) & 1u) && eng_txf_alpha_on()) {
+                u8 sel[4];
+                rsx_texture_component_remap(t.remap, t.format & 0x9Fu, sel);
+                if (sel[0] < RSX_REMAP_ZERO) texk |= 1u << (16 + u);
+            }
+        }
+        const u32 base_fmt = t.format & RSX_TEX_FMT_BASE_MASK & ~(u32)RSX_TEX_FMT_UNNORM;
+        if (u < 4 && !t.cubemap && base_fmt >= RSX_TEX_FMT_DEPTH24_D8 &&
+            base_fmt <= RSX_TEX_FMT_DEPTH24_D8 + 3u && eng_shadows_on()) {
+            int snap = 0;
+            for (u32 i = 0; i < g.n_zdepths && !snap; i++)
+                snap = g.zdepths[i].handle && g.zdepths[i].location == t.location &&
+                       g.zdepths[i].offset == t.offset;
+            if (snap)
+                shkey |= (1u << u) | (((t.wrap >> 28) & 7u) << (4 + 3 * u));
+            else if (eng_shadow_lit() || eng_shadow_skipping())
+                shkey |= (1u << u) | (7u << (4 + 3 * u));
+        }
+    }
+    const u32 dbt = (eng_dbt_on() && (rsx_dsp_reg(r, 0x0380u) & 1u) &&
+                     !((m->tex_mask >> ENG_DBT_UNIT) & 1u)) ? 1u : 0u;
+    const u32 fp_ctrl = rsx_dsp_shader_control(r);
+    const u32 vtex = eng_vtex_mask_of(r);
+    const u32 at = rsx_dsp_reg(r, M_ALPHA_TEST_ENABLE) & 1u;
+    const u32 af = rsx_dsp_reg(r, M_ALPHA_FUNC);
+    const u64 k = eng_la_key_h(m->vhash, m->fhash, fp_ctrl, cube_mask, vtex, m->in_mask,
+                               at, af, shkey, texk, dbt);
+    if (!eng_la_seen_add(k)) return;
+    s_la_st.fresh++;
+    u32 nconst = 0;
+    int vi = 0, fi = 0;
+    s_la_built_now++;
+    s_la_st.built++;
+    eng_guest_hlsl(vp_uc, m->vinstrs, m->fp, m->fsize, fp_ctrl, cube_mask, vtex, m->in_mask,
+                   at, af, shkey, texk, dbt, ~0u, 1, s_la_vs, sizeof s_la_vs,
+                   s_la_ps, sizeof s_la_ps, &nconst, &vi, &fi);
+    if (vi <= 0 || fi <= 0) { s_la_st.failed++; return; }
+    if (!g.be->shader_missing(g.be->user, s_la_vs, s_la_ps)) return;
+    g.be->shader_prefetch(g.be->user, s_la_vs, s_la_ps);
+    s_la_st.sent++;
+}
+
+static void eng_la_word(void* user, u32 method, u32 arg)
+{
+    (void)user;
+    rsx_dispatch_method(s_la_dsp, (method >= 0xE000u) ? (method & 0xFFFCu) : (method & 0x1FFCu), arg);
+}
+
+static void eng_la_run(void)
+{
+    u32 put = 0;
+    (void)s_la_scan(eng_la_word, NULL, 0, &put);   /* the put only */
+    if (s_la_have_put && put == s_la_put) { s_la_st.skip_put++; return; }
+    s_la_have_put = 1;
+    s_la_put = put;
+    if (!s_la_dsp && !(s_la_dsp = (rsx_dispatch*)malloc(sizeof *s_la_dsp))) return;
+    const double t0 = eng_la_ms();
+    memcpy(s_la_dsp, &g.rsx, sizeof *s_la_dsp);
+    memset(&s_la_dsp->sink, 0, sizeof s_la_dsp->sink);
+    s_la_dsp->sink.end = eng_la_end;
+    s_la_built_now = 0;
+    s_la_gen++;
+    const u64 sent0 = s_la_st.sent, draws0 = s_la_st.draws;
+    const u32 n = s_la_scan(eng_la_word, NULL, ENG_LA_MAX_WORDS, &put);
+    const double ms = eng_la_ms() - t0;
+    s_la_st.scans++;
+    s_la_st.words += n;
+    s_la_st.ms += ms;
+    if (ms > s_la_st.ms_max) s_la_st.ms_max = ms;
+    if (s_la_st.scans <= 8 || (s_la_st.scans & 31u) == 0 || ms >= 16.0)
+        fprintf(stderr, "[lookahead] scan %llu: %u words, %llu draws, %llu pairs sent, "
+                "%u built, %.1f ms | total %llu draws, %llu new, %llu built (%llu failed), "
+                "%llu sent, %llu same put, %.0f ms (max %.1f)\n",
+                (unsigned long long)s_la_st.scans, n,
+                (unsigned long long)(s_la_st.draws - draws0),
+                (unsigned long long)(s_la_st.sent - sent0), s_la_built_now, ms,
+                (unsigned long long)s_la_st.draws, (unsigned long long)s_la_st.fresh,
+                (unsigned long long)s_la_st.built, (unsigned long long)s_la_st.failed,
+                (unsigned long long)s_la_st.sent, (unsigned long long)s_la_st.skip_put,
+                s_la_st.ms, s_la_st.ms_max);
+}
+#endif
+
 /* The pipeline for this draw, built once per distinct key. A negative result
  * is cached too (handle 0), so a program pair that will not translate is not
  * retried on every draw of every frame. */
@@ -2770,52 +3064,24 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         snprintf(s_vs_hlsl, sizeof s_vs_hlsl, "%s", kEngFixedVS);
         snprintf(s_ps_hlsl, sizeof s_ps_hlsl, "%s", kEngFixedPS);
     } else {
-        vi = rsx_vp_decompile_compact_ex(vp_uc, vp_instrs * 16u, vtex_mask,
-                                         layout->mask, s_vs_hlsl,
-                                         sizeof s_vs_hlsl);
-        fi = rsx_fp_decompile_buffered_ex(fp_uc, fp_size, fp_ctrl, cube_mask,
-                                          s_ps_hlsl, sizeof s_ps_hlsl, &nconst);
-        if (fi > 0 && nconst != g.fp_constants.count) fi = -1;
-        if (fi > 0 && rs->alpha_test_enable &&
-            rsx_fp_apply_alpha_test_buffered(s_ps_hlsl, sizeof s_ps_hlsl,
-                                             rs->alpha_func) < 0)
-            fi = -1;
-        if (fi > 0 && shkey) eng_fp_sun_ndl_clamp(s_ps_hlsl, sizeof s_ps_hlsl);
-        if (fi > 0 && shkey &&
-            eng_fp_shadow_rewrite(s_ps_hlsl, sizeof s_ps_hlsl, shkey) < 0)
-            fi = -1;
-        if (fi > 0 && texk) {
-            const int nx = eng_fp_txf_rewrite(s_ps_hlsl, sizeof s_ps_hlsl, texk);
-            if (nx < 0) fi = -1;
-            static u32 logs = 0;
-            if (logs < 12 || nx < 0) {
-                logs++;
-                fprintf(stderr, "[rsx engine] TEX_XF: %d sample(s) wrapped (unit modes 0x%04X)\n", nx, texk);
-            }
-        }
-#if defined(__APPLE__)
-        if (fi > 0 && rsx_engine_render_scaled()) {
-            const int r = eng_fp_wpos_rewrite(s_ps_hlsl, sizeof s_ps_hlsl);
-            if (r < 0) fi = -1;
-            static u32 logs = 0;
-            if (r && (logs < 8 || r < 0)) {
-                logs++;
-                fprintf(stderr, "[rsx engine] RENDER_SCALE: fragment WPOS %s\n",
-                        r < 0 ? "NOT rewritten (program dropped)" : "scaled to guest pixels");
-            }
-        }
-#endif
-        /* A failed insert keeps the draw, untested, as before this switch. */
-        if (fi > 0 && dbt) {
-            const int r = eng_fp_dbt_rewrite(s_ps_hlsl, sizeof s_ps_hlsl, cube_mask);
-            static u32 logs = 0;
-            if (logs < 6 || r < 0) {
-                logs++;
-                fprintf(stderr, "[rsx engine] DEPTH_BOUNDS: test %s in the fragment program\n",
-                        r < 0 ? "NOT inserted" : "inserted");
-            }
-        }
+        eng_guest_hlsl(vp_uc, vp_instrs, fp_uc, fp_size, fp_ctrl, cube_mask, vtex_mask,
+                       layout->mask, rs->alpha_test_enable, rs->alpha_func, shkey, texk,
+                       dbt, g.fp_constants.count, 0, s_vs_hlsl, sizeof s_vs_hlsl,
+                       s_ps_hlsl, sizeof s_ps_hlsl, &nconst, &vi, &fi);
     }
+#if defined(__APPLE__)
+    /* MSL_LOOKAHEAD: this pair is known now; a new shader here is about to
+     * be made on this thread, so first have the rest of the published FIFO
+     * looked at and its new programs started in the background. */
+    if (!fixed && vi > 0 && fi > 0 && eng_la_on()) {
+        eng_la_seen_add(eng_la_key(vp_uc, vp_instrs, fp_uc, fp_size, fp_ctrl, cube_mask,
+                                   vtex_mask, layout->mask, rs->alpha_test_enable,
+                                   rs->alpha_func, shkey, texk, dbt));
+        if (g.be->shader_missing && g.be->shader_prefetch &&
+            g.be->shader_missing(g.be->user, s_vs_hlsl, s_ps_hlsl))
+            eng_la_run();
+    }
+#endif
     if (vi > 0 && fi > 0)
         handle = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, rs,
                                        layout, layout->stride, rt_fmt, rt_count);

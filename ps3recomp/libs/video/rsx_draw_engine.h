@@ -253,6 +253,17 @@ typedef struct rsx_draw_backend {
     void  (*draw_arena)(void* user, rsx_topology topology, u64 vb_pos,
                         u32 vertex_count, u32 stride, u64 ib_pos,
                         u32 index_count);
+#if defined(__APPLE__)
+    /* Optional, both or none (Apple, MSL_LOOKAHEAD): background shader
+     * work for programs the FIFO is about to use.
+     *   shader_missing:  1 when the backend has no function yet for one of
+     *     these two programs (a pipeline_create with them would compile).
+     *   shader_prefetch: start making both functions off the render thread.
+     *     A hint only: pipeline_create takes the result only for the same
+     *     source text, and makes the function itself otherwise. */
+    int   (*shader_missing)(void* user, const char* vs_hlsl, const char* ps_hlsl);
+    void  (*shader_prefetch)(void* user, const char* vs_hlsl, const char* ps_hlsl);
+#endif
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */
@@ -289,6 +300,16 @@ void rsx_draw_engine_method(u32 method, u32 arg);
  * PS3RECOMP_ENGINE_WORD_INLINE=0, or the other A/B phase with
  * WORD_INLINE_PHASE=0|1. */
 rsx_dispatch* rsx_draw_engine_word_dsp(void);
+
+/* Apple (MSL_LOOKAHEAD): the FIFO walker's read-only look at the words
+ * between its get and the latest put. The scanner calls `word` for each
+ * method word the walker would feed the engine (subchannel bits on, as
+ * rsx_draw_engine_method takes them), skipping constant and inline-array
+ * data, and returns how many it fed; *out_put is the put it read. It runs on
+ * the walker's thread, from inside a draw. NULL unregisters. */
+typedef u32 (*rsx_fifo_scan_fn)(void (*word)(void* user, u32 method, u32 arg),
+                                void* user, u32 max_words, u32* out_put);
+void rsx_draw_engine_set_fifo_scanner(rsx_fifo_scan_fn fn);
 #endif
 
 /* The FIFO walker read a new put, or reached an NV406E semaphore acquire:
