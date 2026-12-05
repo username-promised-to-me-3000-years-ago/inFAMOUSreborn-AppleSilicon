@@ -4060,12 +4060,12 @@ enum { LA_QUEUED, LA_BUSY, LA_READY, LA_DEAD };
 static la_entry*       s_la;
 static u32*            s_la_idx;      /* entry + 1, 0 = empty slot */
 static u32             s_la_n, s_la_next, s_la_threads, s_la_full;
-static int             s_la_on, s_la_verify, s_la_keep_msl;
+static int             s_la_on, s_la_verify, s_la_keep_msl, s_la_started;
 static pthread_mutex_t s_la_lk = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  s_la_work = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t  s_la_done = PTHREAD_COND_INITIALIZER;
 static unsigned        s_la_used, s_la_waited, s_la_early, s_la_failed, s_la_built;
-static unsigned        s_la_vchecked, s_la_vdiffer;
+static unsigned        s_la_vchecked, s_la_vdiffer, s_la_mc_checked, s_la_mc_differ, s_la_dropped;
 static double          s_la_wait_ms, s_la_tr_ms, s_la_msl_ms, s_la_wait_max;
 
 static void la_log(const char* why)
@@ -4083,6 +4083,8 @@ static void la_log(const char* why)
             s_la_waited, s_la_wait_ms, s_la_wait_max, s_la_early, pend, ready,
             s_la_full ? ", table full" : "");
     if (s_la_verify) fprintf(stderr, "; verify %u checked, %u differ", s_la_vchecked, s_la_vdiffer);
+    if (s_mc_verify) fprintf(stderr, "; cache verify %u checked, %u differ", s_la_mc_checked, s_la_mc_differ);
+    if (s_la_dropped) fprintf(stderr, "; %u unused dropped", s_la_dropped);
     fputc('\n', stderr);
 }
 
@@ -4107,6 +4109,7 @@ static void* la_worker(void* arg)
     pthread_setname_np("msl-lookahead");
     const size_t cap = sizeof s_msl;
     char* msl = (char*)malloc(cap);
+    char* old = s_mc_verify ? (char*)malloc(cap) : NULL;   /* MSL_CACHE_VERIFY: the file, to compare */
     char log[2048];
     if (!msl) return NULL;
     for (;;) {
@@ -4127,7 +4130,21 @@ static void* la_worker(void* arg)
             int tr = 0;
             if (!cached) {
                 tr = rsx_hlsl_to_msl(hlsl, stage, msl, (u32)cap, log, sizeof log);
-                if (tr == 0 && s_mc_on > 0) mc_put(hlsl, stage, msl);
+                if (tr == 0 && s_mc_on > 0) {
+                    /* Verify as the frame clock does: compare with the file, write only a new one. */
+                    if (s_mc_verify && old && mc_read(hlsl, stage, old, cap)) {
+                        const int differ = strcmp(old, msl) != 0;
+                        pthread_mutex_lock(&s_la_lk);
+                        s_la_mc_checked++;
+                        if (differ) s_la_mc_differ++;
+                        pthread_mutex_unlock(&s_la_lk);
+                        if (differ)
+                            fprintf(stderr, "[msl-cache] lookahead %016llx: file differs from a new translation\n",
+                                    (unsigned long long)e->h);
+                    } else {
+                        mc_put(hlsl, stage, msl);
+                    }
+                }
             }
             const double t1 = cst_now_ms();
             id<MTLFunction> fn = nil;
@@ -4166,6 +4183,7 @@ static int la_start(void)
     static int started;
     if (started) return s_la_on;
     started = 1;
+    s_la_started = 1;
     s_la = (la_entry*)calloc(LA_CAP, sizeof *s_la);
     s_la_idx = (u32*)calloc(LA_SLOTS, sizeof *s_la_idx);
     if (!s_la || !s_la_idx || !s_dev || !rsx_hlsl_to_msl_available()) {
@@ -4221,6 +4239,9 @@ static int eng_shader_missing(void* user, const char* vs_hlsl, const char* ps_hl
         if (!src[k]) continue;
         const u64 h = fnv1a64(src[k], (u32)strlen(src[k]), 1469598103934665603ull);
         if (eng_func_known(h)) continue;
+        /* Backend off (start failed) or table full: nothing more is taken, so
+         * no scan (0); before the first start 1, so the first prefetch starts it. */
+        if (s_la_started && (!s_la_on || s_la_full)) return 0;
         if (!s_la_on) return 1;
         pthread_mutex_lock(&s_la_lk);
         const int live = la_find(src[k], h, st[k]) != NULL;
@@ -4267,6 +4288,29 @@ static void eng_shader_prefetch(void* user, const char* vs_hlsl, const char* ps_
         pthread_cond_broadcast(&s_la_work);
         pthread_mutex_unlock(&s_la_lk);
     }
+}
+
+/* BG_TRIM: let go of built programs nothing asked for yet (wrong guesses
+ * are never taken, so they would stay for the whole run). A program asked
+ * for later is compiled on the frame clock as before. */
+static unsigned la_drop_unused(void)
+{
+    if (!s_la_on) return 0;
+    unsigned n = 0;
+    pthread_mutex_lock(&s_la_lk);
+    for (u32 i = 0; i < s_la_n; i++) {
+        la_entry* e = &s_la[i];
+        if (e->state != LA_READY) continue;
+        if (e->fn) CFRelease(e->fn);
+        e->fn = NULL;
+        free(e->msl); e->msl = NULL;
+        free(e->hlsl); e->hlsl = NULL;
+        e->state = LA_DEAD;
+        n++;
+    }
+    s_la_dropped += n;
+    pthread_mutex_unlock(&s_la_lk);
+    return n;
 }
 
 /* eng_function's lookahead step: 1 and *out when a worker made this
@@ -6574,8 +6618,10 @@ void rsx_metal_backend_bg_trim(void)
             s_bg_arena_ptr = [s_eng_arena contents];
             [s_eng_arena setPurgeableState:MTLPurgeableStateEmpty];
         }
+        const unsigned la_dropped = la_drop_unused();
         s_bg_trimmed = 1;
         s_eng_fcb_valid = 0;        /* FCB_DEDUP compares against the emptied stage */
+        if (la_dropped) fprintf(stderr, "[lookahead] trim: %u unused programs let go\n", la_dropped);
         fprintf(stderr, "[ios-mem] trim: texture pool %llu MB, stage ring %llu MB, geometry memo "
                 "%llu MB let go; kept: textures and targets %llu MB; Metal total now %llu MB\n",
                 (unsigned long long)(pool >> 20), (unsigned long long)(ring >> 20),

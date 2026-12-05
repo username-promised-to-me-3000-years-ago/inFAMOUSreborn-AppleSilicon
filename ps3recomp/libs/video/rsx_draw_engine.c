@@ -2907,7 +2907,11 @@ static void eng_la_end(void* user, const rsx_dispatch* r)
 static void eng_la_word(void* user, u32 method, u32 arg)
 {
     (void)user;
-    rsx_dispatch_method(s_la_dsp, (method >= 0xE000u) ? (method & 0xFFFCu) : (method & 0x1FFCu), arg);
+    const u32 m = (method >= 0xE000u) ? (method & 0xFFFCu) : (method & 0x1FFCu);
+    /* VP_UPLOAD_INST (0x0B80..0x0BFC) changes the copy's vertex program words:
+     * the program memo is keyed by address only, so start a new generation. */
+    if (m - 0x0B80u < 0x80u) s_la_gen++;
+    rsx_dispatch_method(s_la_dsp, m, arg);
 }
 
 static void eng_la_run(void)
