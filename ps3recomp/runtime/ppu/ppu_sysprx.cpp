@@ -166,12 +166,25 @@ extern "C" { extern volatile long long g_gcm_ref_pub_count;    /* cellGcmSys.c *
              unsigned long long ppu_thread_cpu_us(unsigned tid);   /* sys_ppu_thread.c */
              unsigned ppu_thread_prof_pc(unsigned tid); }
 static volatile long g_lwm_tab_lock = 0;
+/* Lock-free hints and once-read settings: a peek at the lock word / waiter count outside the lock
+ * (fair handoff), log caps, and the getenv flags below (two threads may both read the env on first use;
+ * same answer). A stale value only costs a yield or one log line. Off Windows they are relaxed atomics
+ * (same ldr/str on arm64, and ThreadSanitizer sees them); Windows keeps the plain accesses. */
+#ifdef _WIN32
+#define LWM_PEEK(f)    (f)
+#define LWM_SET(f, v)  ((f) = (v))
+#define LWM_BUMP(f)    (++(f))
+#else
+#define LWM_PEEK(f)    __atomic_load_n(&(f), __ATOMIC_RELAXED)
+#define LWM_SET(f, v)  __atomic_store_n(&(f), (v), __ATOMIC_RELAXED)
+#define LWM_BUMP(f)    __atomic_add_fetch(&(f), 1, __ATOMIC_RELAXED)
+#endif
 /* PS3_LWMUTEX_TRACE=1: reconstruct the lwmutex lock-convoy that stalls LBP's loader.
  * Records, per mutex, the acquiring tid + a QPC microsecond timestamp; on a
  * contended block it logs who holds it and for how long; on unlock it flags a
  * long hold. The leaf holder (the one blocked on a non-lwmutex wait) is the
  * convoy root. Default OFF. */
-static int lwm_trace(void){ static int v=-1; if(v<0){const char*e=getenv("PS3_LWMUTEX_TRACE"); v=e?1:0;} return v; }
+static int lwm_trace(void){ static int v=-1; int r=LWM_PEEK(v); if(r<0){const char*e=getenv("PS3_LWMUTEX_TRACE"); r=e?1:0; LWM_SET(v,r);} return r; }
 static long long lwm_now_us(void){
 #ifdef _WIN32
     static LARGE_INTEGER freq={0}; if(!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -246,11 +259,12 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
 #endif
 static int lwm_fast(void)
 {
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("PS3_LWM_FAST"); v = (e && *e == '0') ? 0 : 1;
+    static int v = -1;   /* read once; LWM_PEEK/LWM_SET: two threads may both read the env (same answer) */
+    int r = LWM_PEEK(v);
+    if (r < 0) { const char* e = getenv("PS3_LWM_FAST"); r = (e && *e == '0') ? 0 : 1; LWM_SET(v, r);
                  fprintf(stderr, "[LWM] user-space lwmutex fast path: %s (v96b; PS3_LWM_FAST=0 = semaphores)\n",
-                         v ? "ON" : "off"); }
-    return v;
+                         r ? "ON" : "off"); }
+    return r;
 }
 static bool lwm_word_trylock(struct LwmSlot* sl)
 {
@@ -287,14 +301,15 @@ static void lwm_word_unlock(struct LwmSlot* sl)
 static int lwm_fair(void)
 {
     static int v = -1;
-    if (v < 0) { const char* e = getenv("PS3_LWM_FAIR"); v = (e && *e == '0') ? 0 : 1;
-                 fprintf(stderr, "[LWM] v98b fair lwmutex handoff: %s (PS3_LWM_FAIR=0 = v96b barging)\n", v ? "ON" : "off"); }
-    return v;
+    int r = LWM_PEEK(v);
+    if (r < 0) { const char* e = getenv("PS3_LWM_FAIR"); r = (e && *e == '0') ? 0 : 1; LWM_SET(v, r);
+                 fprintf(stderr, "[LWM] v98b fair lwmutex handoff: %s (PS3_LWM_FAIR=0 = v96b barging)\n", r ? "ON" : "off"); }
+    return r;
 }
 static void lwm_yield_to_waiter(struct LwmSlot* sl)
 {
     for (int i = 0; i < 256 + 192; i++) {   /* ~256 pauses, then up to 192 yields (~1-2 ms worst case) */
-        if (sl->state != 0 || sl->waiters <= 0) return;   /* a waiter took it / nobody waits */
+        if (LWM_PEEK(sl->state) != 0 || LWM_PEEK(sl->waiters) <= 0) return;   /* a waiter took it / nobody waits */
         if (i < 256) YieldProcessor(); else SwitchToThread();
     }
 }
@@ -317,7 +332,7 @@ static void* lwm_sem(uint32_t) { return nullptr; }
  * one mutex with the resulting recursion count and the caller's guest code
  * pointers -- pairs pushes with pops to find the lock whose release never
  * comes. Diagnostic only. */
-static uint32_t lwm_trace_ea(void){ static uint32_t v=1; if(v==1){const char*e=getenv("LWM_TRACE_EA"); v=e?(uint32_t)strtoul(e,0,16):0;} return v; }
+static uint32_t lwm_trace_ea(void){ static uint32_t v=1; uint32_t r=LWM_PEEK(v); if(r==1){const char*e=getenv("LWM_TRACE_EA"); r=e?(uint32_t)strtoul(e,0,16):0; LWM_SET(v,r);} return r; }
 static void lwm_trace_log(ppu_context* ctx, uint32_t lwm, const char* what, uint32_t recur)
 {
     uint32_t sp = (uint32_t)ctx->gpr[1];
@@ -353,12 +368,12 @@ static void sys_lwmutex_lock(ppu_context* ctx)
             ctx->gpr[3] = 0;
             return;
         }
-        if (lwm_fast() && sl->waiters > 0 && lwm_fair()) lwm_yield_to_waiter(sl);   /* v98b */
+        if (lwm_fast() && LWM_PEEK(sl->waiters) > 0 && lwm_fair()) lwm_yield_to_waiter(sl);   /* v98b */
         if (lwm_fast() ? !lwm_word_trylock(sl) : WaitForSingleObject(s, 0) != WAIT_OBJECT_0) {
             /* Contended: log who we're stuck behind (owner stamped at acquire),
              * then block. Bounded diagnostics for park hunts; uncapped while the
              * probe window is open (g_nd_inpump). */
-            static long _bl = 0; long _b = ++_bl;
+            static long _bl = 0; long _b = LWM_BUMP(_bl);
             if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-BLOCK] tid=%llu lwm=0x%08X owner=%u recur=%u tmo=%lluus\n",
                 (unsigned long long)ctx->thread_id, lwm, vm_read32(lwm + LWM_OWNER), vm_read32(lwm + LWM_RECUR),
                 (unsigned long long)timeout_us);
@@ -477,11 +492,12 @@ static void sys_lwcond_create(ppu_context* ctx)
     uint32_t lwcond  = (uint32_t)ctx->gpr[3];
     uint32_t lwmutex = (uint32_t)ctx->gpr[4];
     vm_write32(lwcond + 0x00, lwmutex);
-    vm_write32(lwcond + 0x04, ++s_lwcond_id);
-    if ((s_lwcond_create_count < 32 && s_lwcond_create_count++ < 32)) {
+    const uint32_t qid = LWM_BUMP(s_lwcond_id);   /* creates can run on several threads at once */
+    vm_write32(lwcond + 0x04, qid);
+    if (LWM_PEEK(s_lwcond_create_count) < 32 && LWM_BUMP(s_lwcond_create_count) <= 32) {
         fprintf(stderr,
                 "[LWCOND] create cond=0x%08X mutex=0x%08X queue=0x%08X tid=%llu lr=0x%08X\n",
-                lwcond, lwmutex, s_lwcond_id,
+                lwcond, lwmutex, qid,
                 (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr);
     }
     ctx->gpr[3] = 0;
@@ -531,25 +547,32 @@ LwsSite s_lws_site[16];
 bool lws_enabled()
 {
     static int v = -1;
-    if (v < 0) { const char* e = getenv("PS3_TELEM"); v = e && *e == '1'; }
-    return v != 0;
+    int r = LWM_PEEK(v);
+    if (r < 0) { const char* e = getenv("PS3_TELEM"); r = e && *e == '1'; LWM_SET(v, r); }
+    return r != 0;
 }
-int lwc_per_obj_env() { static int v = -1; if (v < 0) { const char* e = getenv("LWCOND_PER_OBJ"); v = (e && *e == '0') ? 0 : 1; } return v; }
-int lwc_ab_phase() { static int v = -2; if (v == -2) { const char* e = getenv("LWCOND_AB"); v = e ? atoi(e) : 5; } return v; }
-int lwc_ab_long_phase() { static int v = -2; if (v == -2) { const char* e = getenv("LWCOND_AB_LONG"); v = e ? atoi(e) : 6; } return v; }
+int lwc_per_obj_env() { static int v = -1; int r = LWM_PEEK(v); if (r < 0) { const char* e = getenv("LWCOND_PER_OBJ"); r = (e && *e == '0') ? 0 : 1; LWM_SET(v, r); } return r; }
+int lwc_ab_phase() { static int v = -2; int r = LWM_PEEK(v); if (r == -2) { const char* e = getenv("LWCOND_AB"); r = e ? atoi(e) : 5; LWM_SET(v, r); } return r; }
+int lwc_ab_long_phase() { static int v = -2; int r = LWM_PEEK(v); if (r == -2) { const char* e = getenv("LWCOND_AB_LONG"); r = e ? atoi(e) : 6; LWM_SET(v, r); } return r; }
 }
 extern "C" volatile int g_ab_mask;
 namespace {
 bool lwc_per_obj() { return lwc_per_obj_env() && g_ab_mask != lwc_ab_phase(); }
 long long lwc_poll_us()
 {
-    static long long v = -1, vl = -1;
-    if (v < 0) { const char* e = getenv("LWCOND_POLL_MS"); double ms = e ? atof(e) : 1.0; if (ms < 0.05) ms = 0.05; v = (long long)(ms * 1000.0);
-                 const char* e2 = getenv("LWCOND_POLL_LONG_MS"); double ml = e2 ? atof(e2) : 20.0; if (ml < 0.05) ml = 0.05; vl = (long long)(ml * 1000.0);
-                 fprintf(stderr, "[LWCOND] v103C per-lwcond waits: %s (LWCOND_PER_OBJ; PS3_AB phase %d = old global condvar), non-strict poll cap %.2f ms "
-                                 "(LWCOND_POLL_MS; PS3_AB phase %d = %.2f ms LWCOND_POLL_LONG_MS)\n",
-                         lwc_per_obj_env() ? "ON" : "off", lwc_ab_phase(), v / 1000.0, lwc_ab_long_phase(), vl / 1000.0); }
-    return (lwc_per_obj_env() && g_ab_mask == lwc_ab_long_phase()) ? vl : v;
+    /* Both caps set together, once (function-local static): the old lazy init could let a second
+     * thread see v set and vl still -1. */
+    struct Caps { long long v, vl; };
+    static const Caps c = [] {
+        Caps k;
+        const char* e = getenv("LWCOND_POLL_MS"); double ms = e ? atof(e) : 1.0; if (ms < 0.05) ms = 0.05; k.v = (long long)(ms * 1000.0);
+        const char* e2 = getenv("LWCOND_POLL_LONG_MS"); double ml = e2 ? atof(e2) : 20.0; if (ml < 0.05) ml = 0.05; k.vl = (long long)(ml * 1000.0);
+        fprintf(stderr, "[LWCOND] v103C per-lwcond waits: %s (LWCOND_PER_OBJ; PS3_AB phase %d = old global condvar), non-strict poll cap %.2f ms "
+                        "(LWCOND_POLL_MS; PS3_AB phase %d = %.2f ms LWCOND_POLL_LONG_MS)\n",
+                lwc_per_obj_env() ? "ON" : "off", lwc_ab_phase(), k.v / 1000.0, lwc_ab_long_phase(), k.vl / 1000.0);
+        return k;
+    }();
+    return (lwc_per_obj_env() && g_ab_mask == lwc_ab_long_phase()) ? c.vl : c.v;
 }
 /* v156: per-call-site poll cap for NON-strict waits (LWCOND_SITE_POLL=<hex lr>:<ms>[,...]; default
  * "524824:16"; "0" or empty = off = every site uses LWCOND_POLL_MS as before). A non-strict wait still
@@ -634,27 +657,36 @@ void lws_report()
  *   guest return addresses (inFamous sets 18631C,18638C = SP Movie Player).
  * PS3_LWCOND_STRICT=1: strict for every wait (debug; currently stalls FIOS).
  * PS3_LWCOND_POLL=1: never strict. */
-bool lwc_strict(uint32_t lr)
+/* Parsed once, thread-safe (function-local static). The old lazy init set nlr = 0 before it filled
+ * lrs[], so a second thread making its first wait at the same time could see no strict site, or a
+ * count ahead of its entries (arm64), and wait non-strict once (lwsync_stress / TSAN). */
+struct LwcStrictCfg { int all = 0, never = 0, nlr = 0; uint32_t lrs[16] = {0}; };
+const LwcStrictCfg& lwc_strict_cfg()
 {
-    static int all = -1, never = -1; static uint32_t lrs[16]; static int nlr = -1;
-    if (all < 0) { const char* e = getenv("PS3_LWCOND_STRICT"); all = (e && *e && *e != '0') ? 1 : 0; }
-    if (never < 0) { const char* e = getenv("PS3_LWCOND_POLL"); never = (e && *e && *e != '0') ? 1 : 0; }
-    if (nlr < 0) {
-        nlr = 0;
+    static const LwcStrictCfg cfg = [] {
+        LwcStrictCfg c;
+        { const char* e = getenv("PS3_LWCOND_STRICT"); c.all = (e && *e && *e != '0') ? 1 : 0; }
+        { const char* e = getenv("PS3_LWCOND_POLL"); c.never = (e && *e && *e != '0') ? 1 : 0; }
         if (const char* e = getenv("PS3_LWCOND_STRICT_LR")) {
             const char* q = e;
-            while (*q && nlr < 16) { char* end = nullptr; unsigned long v = strtoul(q, &end, 16);
-                if (end == q) break; lrs[nlr++] = (uint32_t)v; q = end; while (*q == ',' || *q == ' ') q++; }
-            fprintf(stderr, "[LWCOND] strict waits at %d call site(s) (PS3_LWCOND_STRICT_LR=%s)\n", nlr, e);
+            while (*q && c.nlr < 16) { char* end = nullptr; unsigned long v = strtoul(q, &end, 16);
+                if (end == q) break; c.lrs[c.nlr++] = (uint32_t)v; q = end; while (*q == ',' || *q == ' ') q++; }
+            fprintf(stderr, "[LWCOND] strict waits at %d call site(s) (PS3_LWCOND_STRICT_LR=%s)\n", c.nlr, e);
         }
-    }
-    if (never) return false;
-    if (all) return true;
-    for (int i = 0; i < nlr; i++) if (lrs[i] == lr) return true;
+        return c;
+    }();
+    return cfg;
+}
+bool lwc_strict(uint32_t lr)
+{
+    const LwcStrictCfg& c = lwc_strict_cfg();
+    if (c.never) return false;
+    if (c.all) return true;
+    for (int i = 0; i < c.nlr; i++) if (c.lrs[i] == lr) return true;
     return false;
 }
-long lwc_max_ms() { static long v = -2; if (v == -2) { const char* e = getenv("PS3_LWCOND_MAX_MS"); v = e ? atol(e) : 3000; } return v; }
-int lwc_trace() { static int v = -1; if (v < 0) { const char* e = getenv("PS3_LWCOND_TRACE"); v = e ? atoi(e) : 0; } return v; }
+long lwc_max_ms() { static long v = -2; long r = LWM_PEEK(v); if (r == -2) { const char* e = getenv("PS3_LWCOND_MAX_MS"); r = e ? atol(e) : 3000; LWM_SET(v, r); } return r; }
+int lwc_trace() { static const int v = [] { const char* e = getenv("PS3_LWCOND_TRACE"); return e ? atoi(e) : 0; }(); return v; }
 void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
 {
     int w = 0;
@@ -687,7 +719,7 @@ void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
     }
     if (lws && w == 0) s_lws_sig_nowaiter++;
     static long n = 0;
-    if (lwc_trace() && n++ < lwc_trace())
+    if (lwc_trace() && LWM_BUMP(n) <= lwc_trace())
         fprintf(stderr, "[LWCOND] %s cond=0x%08X waiters=%d tid=%llu lr=0x%08X\n", what, cond, w,
                 (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr);
 }
@@ -731,8 +763,9 @@ static void sys_lwcond_wait(ppu_context* ctx)
          * strict path uses, with a 1 ms cap: an unsignalled wait behaves exactly
          * as before (wake after ~1 ms and re-check, which FIOS relies on), a
          * signalled one wakes immediately. PS3_LWCOND_POLL_SLEEP=1 -> old Sleep(1). */
-        static int s_poll_sleep = -1;
-        if (s_poll_sleep < 0) { const char* e = getenv("PS3_LWCOND_POLL_SLEEP"); s_poll_sleep = (e && *e == '1') ? 1 : 0; }
+        static int s_poll_sleep_v = -1;
+        int s_poll_sleep = LWM_PEEK(s_poll_sleep_v);
+        if (s_poll_sleep < 0) { const char* e = getenv("PS3_LWCOND_POLL_SLEEP"); s_poll_sleep = (e && *e == '1') ? 1 : 0; LWM_SET(s_poll_sleep_v, s_poll_sleep); }
         bool strict = lwc_strict((uint32_t)ctx->lr);
         const bool use_obj = lwc_per_obj();
         LwcBucket& bk = lwc_bucket(lwcond);
@@ -795,7 +828,7 @@ static void sys_lwcond_wait(ppu_context* ctx)
                 if (guest_tmo) rc_ret = (int)0x8001000Bu;   /* ETIMEDOUT */
                 else {
                     static long nto = 0;
-                    if ((nto < 40 && nto++ < 40))
+                    if (LWM_PEEK(nto) < 40 && LWM_BUMP(nto) <= 40)
                         fprintf(stderr, "[LWCOND] wait cond=0x%08X tid=%llu lr=0x%08X: no signal in %ld ms -> waking anyway (safety)\n",
                                 lwcond, (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr, max_ms);
                 }
@@ -804,7 +837,7 @@ static void sys_lwcond_wait(ppu_context* ctx)
         const long long t_w1 = lws ? lwc_now_us() : 0;
         if (lws) s_lws_wait_us += t_w1 - t_w0;
         if (site && ctx->thread_id == 1) site->mus += t_w1 - t_w0;   /* v241C: main-thread share per site */
-        if (lwm_fast() && sl->waiters > 0 && lwm_fair()) lwm_yield_to_waiter(sl);   /* v98b */
+        if (lwm_fast() && LWM_PEEK(sl->waiters) > 0 && lwm_fair()) lwm_yield_to_waiter(sl);   /* v98b */
         InterlockedIncrement(&sl->waiters);
         if (lwm_fast()) lwm_word_lock(sl, INFINITE); else WaitForSingleObject(s, INFINITE);
         InterlockedDecrement(&sl->waiters);
