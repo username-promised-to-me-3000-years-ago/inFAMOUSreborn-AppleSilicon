@@ -4,7 +4,9 @@ Read this first every session. Newest entry on top.
 
 ## Now
 
-- **Latest (12-05):** see entries "2026-12-05 (late morning)", "(morning)" and "(night)".
+- **Latest (12-05):** see entries "2026-12-05 (midday)", "(late morning)", "(morning)" and "(night)".
+  - Midday: RSX round 6 neutral on the iPad (kept, exact); Metal encode thread loses 0.75 fps (stays off);
+    iPad is power-limited today (P cores ~1.5 GHz): total CPU per flip now matters.
   - Late morning: RSX trims round 5 (TC_DSP_VEC, DRAW_WORD_LEAN) iPad +1.1%, exact; WALK_LEAN on for iOS/tvOS (+0.3%).
   - Morning: lean SPU write-back drops now default (iPad +2.9%, build vs build), wake trims (+0.4%),
     shader lookahead halves cold-start freezes on the iPad; `--hdl`, V242A_NAP / SERIAL rejected.
@@ -177,6 +179,23 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 
 ---
 
+
+## 2026-12-05 (midday) — round 6 on the iPad, encode thread, iPad power limit
+
+- **RSX round 6 iPad A/B** (REC_UNITS + VP_GEN together, build 7e6d52b, both halves):
+  A -0.20 ± 0.17, B -0.15 ± 0.11: effect -0.03 ± 0.10 fps. Neutral. Kept on (exact, Mac RSX CPU -2.8%).
+  Runs 20261205-085309-ipad-rsx6a, 090245-ipad-rsx6b.
+- **WALK_LEAN** now default on for iOS/tvOS (dedd78a), see "late morning".
+- **Metal encode thread** (`PS3RECOMP_METAL_ENC_THREAD=1`) on the iPad, ABBA, gameplay 150-250 s:
+  off 46.2 / 46.8, on 45.5 / 46.0 flips/s: -0.75 fps. Stays off. Mac check first: works, frame right.
+- **iPad power limit.** `IOS_CPU_LOG_SECS=10` in those runs: P cores sit at 1.51 GHz (12-04 13:42 run:
+  1.80 GHz at 49 fps), thermal 0, low power mode 0, ~620% total CPU, ~5.5 threads waiting for a core.
+  The fps drop since 12-04 (54-55 -> 45-47) fits the lower P clock; the code got faster in between
+  (paired A/Bs). Per-thread in gameplay: rsx fifo 77%, spurs kernel 0/11 66%, game-main 44%,
+  spurs kernel 0/1 41%, w0 lanes 3 x 40%, 3 eng texcs x 10%. A thread that adds work (encode thread)
+  loses. So: cut total CPU per flip (CPU round 5 helper: spins, naps, lanes, texture hashing).
+- New default build ios-def-85cb3d8 (WALK_LEAN on) installed on the iPhone (not opened) and the iPad.
+- Helpers running: SPU codegen round 5 (spills), RSX round 7, CPU round 5 (total CPU per flip).
 
 ## 2026-12-05 (late morning) — RSX trims round 5 on the iPad: +1.1%
 
