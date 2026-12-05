@@ -1458,6 +1458,9 @@ static void gcm_ref_publish_one(void)
 {
     u32 h = s_ref_qhead;
     if (h == s_ref_qtail) return;
+#if defined(__aarch64__)
+    __atomic_thread_fence(__ATOMIC_RELEASE);   /* arm64: the work before this reference is visible first */
+#endif
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
@@ -2363,7 +2366,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     if (m == 0x68u) rsx_draw_engine_data_epoch();   /* draw engine TEXCS: same */
 #endif
                     if (m == 0x64u)      s_sema_offset = v;
-                    else if (m == 0x6Cu) { extern void (*g_rsx_vtx_sync)(void); if (g_rsx_vtx_sync) g_rsx_vtx_sync(); vm_write32(la, v); }
+                    else if (m == 0x6Cu) { extern void (*g_rsx_vtx_sync)(void); if (g_rsx_vtx_sync) g_rsx_vtx_sync();
+#if defined(__aarch64__)
+                                           __atomic_thread_fence(__ATOMIC_RELEASE);   /* arm64: label after the work */
+#endif
+                                           vm_write32(la, v); }
                     else if (m == 0x68u && vm_read32(la) != v) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
              * the hardware does. Off by default: a title whose label nothing
@@ -3008,6 +3015,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
         }
     }
 
+#if defined(__aarch64__)
+    /* arm64: every read of the words behind `get` (and every store they caused) before `get` and the
+     * drained mark move; the guest refills that space as soon as it sees them. x86 keeps this order
+     * by itself (TSO). */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
     g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
     /* GCM_GET_EQ_PUT=1: publish `get` as having reached `put` rather than where
      * the walker actually is. A probe, not a fix -- it removes the back-pressure

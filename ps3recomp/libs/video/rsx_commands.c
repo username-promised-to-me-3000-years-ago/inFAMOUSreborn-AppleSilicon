@@ -509,6 +509,11 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
          * 0x00010000 != 1 and spun forever (gcm/cube sample hang after init).
          * Apply the same swap the hardware does so the pre-swap cancels out. */
         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
+#if defined(__aarch64__)
+        /* arm64: what the RSX read and wrote before this label is done before the guest can see the
+         * label (it reuses that memory next). x86 keeps the order by itself. */
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
         { static int _l=0; if((_l < 8 && _l++ < 8)) fprintf(stderr,"[RSX] label write @0x%08X = 0x%08X (sync fence, raw 0x%08X)\n", VM_HLE_INJECT_BASE+(s_sem_off&0xFFFFFF), val, data); }
         return 0;
@@ -516,6 +521,9 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
       if (method == 0x1D74) {
         extern void vm_write32(uint32_t a, uint32_t v);
         if (g_rsx_vtx_sync) g_rsx_vtx_sync();
+#if defined(__aarch64__)
+        __atomic_thread_fence(__ATOMIC_RELEASE);   /* arm64: as above */
+#endif
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
         return 0;
       } }
