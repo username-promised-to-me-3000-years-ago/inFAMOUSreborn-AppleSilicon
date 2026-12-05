@@ -9,7 +9,8 @@ Read this first every session. Newest entry on top.
     Golden scenes match RPCS3 by eye. More scenes in progress.
   - M6: TSAN clean on sync code (sync_stress, lwsync_stress). 30 min iPad soak: no crash.
   - Speed: SPU merge chains (default), CPU trims rounds 2–3 (exact).
-  - Open: iPad headroom falls ~12 MB/min in long play (`IOS_MEM_DETAIL=1`).
+  - Memory growth in long play fixed (6eaf43e, `ENG_ARPOOL`): iPad footprint flat over 21 min.
+  - Windows fixes ready as diffs, not applied (need the user's OK): `$WORK_DIR/windows-pending/`.
   - Needs the user's OK (Windows): D3D12 BIASED alpha expand, event-flag timed wait.
 - **End-user release:** v0.1.1 is on GitHub (11-15, IPA + Mac zip, user's
   choice; v0.1.0 release deleted; see entries "Release v0.1.1" and
@@ -208,7 +209,8 @@ Four helpers worked in parallel (user's OK to use more usage). Notes in
 - **CPU trims round 3 (exact):** a6ccc83 `SPU_CMD_LEAN` (plain MFC GET/PUT and tag
   update straight from spu_wrch; `_VERIFY=1`: 264M checked, 0 differ),
   f57b6d5 `SPU_RDCH_LEAN`, d5c1115 `SPU_DRAIN_HP`. Mac profile: DMA path self
-  ~4.7 % -> ~4.0 %. iPad A/B not run yet.
+  ~4.7 % -> ~4.0 %. iPad in-run A/B, all three: **+0.15 ± 0.08 fps (+0.4 %)**
+  (`runs/20261205-013728-ipad-cpu3`). Kept.
 - **SPU merge chains form:** `PORT_SPU_MERGE_ARGS=--chains` (single-entry chains
   merged too). iPad in-run A/B **+0.48 ± 0.07 fps (+1.1 %)** and again
   **+0.50 ± 0.16 (+1.4 %)**.
@@ -234,11 +236,43 @@ Four helpers worked in parallel (user's OK to use more usage). Notes in
   (`runs/20261205-010412-sschains2`): save ok (36 threads), load done, 36 threads
   resumed, flips go on. Note: a save takes 6–19 s on this loaded Mac; a
   `MENU_SCRIPT` load less than ~20 s after a save cuts the save off (empty `.part`).
-- **iPad memory growth (open):** the 30 min soak lost ~11.7 MB/min of headroom
+- **iPad memory growth (found and fixed below):** the 30 min soak lost ~11.7 MB/min of headroom
   (`runs/20261205-001228-ipad-soak30`). Same with `PS3RECOMP_ENGINE_GEO_MB=32`
   (12.3 MB/min, `runs/20261205-004501-ipad-mem-geo32`), so not the geometry memo.
   New `IOS_MEM_DETAIL=1` (d5f57d7) splits the footprint (Metal, malloc, guest
   resident, graphics ledger, internal, compressed) to find it.
+
+- **Memory growth fixed (6eaf43e, `ENG_ARPOOL`, Apple, on):**
+  - Cause: the draw engine calls the Metal backend on the RSX thread (frame clock), a plain
+    pthread whose autorelease pool never drains. `texture2DDescriptorWithPixelFormat` alone made
+    ~400 autoreleased `MTLTextureDescriptor`s a second; none were freed until the thread ended.
+  - Mac (`$WORK_DIR/notes/memgrow/memrun.sh`, `MallocStackLogging=lite`, `heap -s`): 114,889
+    descriptors at 300 s, 459,501 at 910 s; Malloc Small 106 -> 192 MB; `leaks`: 2.5 KB only
+    (not leaks: still in the pool). `runs/20261205-013757-macmem`.
+  - Fix: the callbacks that make autoreleased objects (target and depth create, depth snapshot,
+    depth colour copy, surface copy, pipeline create, present, readback) run in `@autoreleasepool`.
+    `ENG_ARPOOL=0` = old (start only).
+  - iPad, 21 min scripted play (`runs/20261205-014801-ipad-memfix`): footprint 1822 -> 1824 MB
+    (Metal 859 -> 861, malloc 144 flat), headroom 6369 -> 6367 MB (was -12 MB/min). 48 fps.
+    No `[stallbt]`, movie and pause menu fine.
+- **Lifted-code thread-locals (CPU helper, both Apple, CMake default ON, OFF = old):**
+  - 166b865 `PORT_PPU_TRAMP_SLOT`: lifted PPU `g_trampoline_fn` read through a TSD slot
+    (force-included `ppu_tramp_slot.h`, same storage). Mac lean: main thread `_tlv_get_addr`
+    1.7 % -> 0. Lifted TU 004 text +3.4 %.
+  - 86dd9d6 `PORT_SPU_FT_SLOT`: raw SPU rc twin built from a copy (`tools/spu_ft_slot.cmake`)
+    that reads `g_spu_fast_tail` from the SPU hot block. Raw SPU thread `_tlv_get_addr`
+    13.6 % -> 0. Generated files and patches untouched.
+  - iPad: ABBA of an ON build against the OFF build (`tools/ios_ab_apps.sh`, below).
+- **Golden scenes round 2, final (`notes/golden2.md`):** all 10 match RPCS3 by eye; RMSE
+  after the MRT fix: title 0.036, wake 0.059, first gameplay 0.050, tutorial 0.056, pause
+  0.130/0.132 (extra port menu rows). Left: legal line (title id), car paint (random per car),
+  cutscene camera pose (flip timing). First loading screen: no RPCS3 ref yet.
+- **Windows fixes as diffs (not applied, need the user's OK):** `$WORK_DIR/windows-pending/`
+  (`README.md`): D3D12 `TXF_ALPHA` (alpha in the BIASED expand; `TXF_ALPHA=0` = old HLSL byte
+  for byte), Win32 event flag timed wait re-check, Win32 event queue receive re-check (two
+  places). All apply cleanly to HEAD. Not compiled (no Windows here).
+- **New tool:** `$WORK_DIR/tools/ios_ab_apps.sh "<tag>|<app>[|VAR=val ...]" ...`: iPad A/B of two
+  builds; installs each side's .app before its 330 s run.
 
 ## 2026-12-04 (late) — iPhone test of the latest build; saved shaders kept across builds
 
