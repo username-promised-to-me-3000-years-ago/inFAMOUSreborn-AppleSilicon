@@ -630,6 +630,30 @@ static int spu_drain_fastret_init(void)
     g_spu_drain_fastret_pub = on;   /* v176 */
     return on;
 }
+#if defined(SPU_HOT_FAST) && !defined(SPU_DRAIN_HP_OLD)
+/* SPU_DRAIN_HP (Apple arm64, 12-05): the trampoline loop below read g_spu_trampoline_fn (the hot block's tramp)
+ * through spu_hot() three or four times per hop: key load + mrs + slot load + null check each (Mac lean profile:
+ * ~half of spu_drain_call.cold.1, 0.57 % of all samples). The block of a thread never moves, so take the address
+ * of its tramp once per drain call. Same storage, same values. SPU_DRAIN_HP=0 old reads (read at the first slow
+ * drain), SPU_DRAIN_HP_PHASE=0|1 (PS3_AB phase parity, spu_cpu_trims_ab_phase). -DSPU_DRAIN_HP_OLD = not built. */
+static int s_drain_hp_on = -1, s_drain_hp_phase = -1, s_drain_hp_cur;
+static __attribute__((noinline, cold)) void spu_drain_hp_init(void)
+{
+    extern volatile int g_ab_phase;
+    const char* e = getenv("SPU_DRAIN_HP");
+    const char* p = getenv("SPU_DRAIN_HP_PHASE");
+    s_drain_hp_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+    s_drain_hp_cur = (s_drain_hp_phase < 0 || (g_ab_phase & 1) == s_drain_hp_phase) ? !(e && *e == '0') : 0;
+    s_drain_hp_on = !(e && *e == '0');
+    fprintf(stderr, "[spu] drain loop takes the hot block once (SPU_DRAIN_HP): %s%s\n",
+            s_drain_hp_on ? "on" : "off (SPU_DRAIN_HP=0)",
+            s_drain_hp_on && s_drain_hp_phase >= 0 ? (s_drain_hp_phase ? " in odd PS3_AB phases" : " in even PS3_AB phases") : "");
+}
+void spu_drain_hp_ab_phase(int phase)
+{
+    if (s_drain_hp_on > 0 && s_drain_hp_phase >= 0) s_drain_hp_cur = (phase & 1) == s_drain_hp_phase;
+}
+#endif
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
     spu_depth_guard_fast(ctx);
@@ -642,6 +666,12 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
      * after the handler's first host function returns -- the handler keeps
      * running as trampolines of this loop -- until its iret fires or the
      * loop exits, whichever first. */
+#if defined(SPU_HOT_FAST) && !defined(SPU_DRAIN_HP_OLD)
+    if (__builtin_expect(s_drain_hp_on < 0, 0)) spu_drain_hp_init();
+    void (**const tp_)(spu_context*) = s_drain_hp_cur ? &SPU_HOT.tramp : (void (**)(spu_context*))0;
+#  undef g_spu_trampoline_fn
+#  define g_spu_trampoline_fn (*(tp_ ? tp_ : &SPU_HOT.tramp))
+#endif
     spu_irq_frame f;
     f.prev = 0; f.depth = 0; f.image_id = 0;
 #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; spu_irq_live_drop(&f); ctx->drain_ret_pc = 0; } while (0)
@@ -736,4 +766,8 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
         }
     }
 #undef SPU_DRAIN_POP_IRQ
+#if defined(SPU_HOT_FAST) && !defined(SPU_DRAIN_HP_OLD)
+#  undef g_spu_trampoline_fn
+#  define g_spu_trampoline_fn (SPU_HOT.tramp)
+#endif
 }

@@ -4938,4 +4938,7 @@ void spu_cpu_trims_ab_phase(int phase)
 #if defined(__APPLE__) && !defined(SPU_RDCH_LEAN_OLD)
     if (s_rdch_lean_on > 0 && s_rdch_lean_phase >= 0) s_rdch_lean_cur = (phase & 1) == s_rdch_lean_phase ? s_rdch_lean_on : 0;
 #endif
+#if defined(SPU_HOT_FAST) && !defined(SPU_DRAIN_HP_OLD)
+    { extern void spu_drain_hp_ab_phase(int); spu_drain_hp_ab_phase(phase); }   /* spu_drain.c: SPU_DRAIN_HP_PHASE */
+#endif
 }
