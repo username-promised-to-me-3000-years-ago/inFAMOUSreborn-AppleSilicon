@@ -2137,11 +2137,12 @@ static inline void gcm_eng_block(u32 type, u32 method, u32 count, const u8* cons
  * (0x64/0x68/0x6C). For such a block every earlier test of the walker fails (flip words, JUMP, CALL,
  * RET, the constant fast path, the semaphores), TCONST_FIFO is unset, and GCM_ENG_FAST takes it with
  * args at header EA + 4: the same call. Read, trace ring, budget and get advance are unchanged.
- * Taken only after GCM_ENG_FAST's own first decision (s_ef > 0). Default OFF (opt-in): on the Mac it cut
- * RSX CPU per flip ~2% but in-run A/Bs at load average 150-500 showed lower flips/s in its phases (3 of 3
- * runs); needs an iPad A/B first. WALK_LEAN=1 = on, WALK_LEAN_PHASE=0|1 = on only in A/B phases of that
- * parity, WALK_LEAN_VERIFY=1 checks the args EA against gcm_io2ea of the first argument for every block
+ * Taken only after GCM_ENG_FAST's own first decision (s_ef > 0). Default ON on iOS/tvOS (iPad in-run A/B,
+ * two pairs, both halves each: +0.18 and +0.12 fps, ~+0.3%), OFF on macOS (Mac: RSX CPU per flip ~-2% but
+ * in-run A/Bs at load average 150-500 showed lower flips/s in its phases, 3 of 3 runs). WALK_LEAN=0 = off,
+ * WALK_LEAN=1 = on, WALK_LEAN_PHASE=0|1 = on only in A/B phases of that parity, WALK_LEAN_VERIFY=1 checks the args EA against gcm_io2ea of the first argument for every block
  * it takes ("N checked, M differ"). */
+#include <TargetConditionals.h>
 static int s_wl_on = -1, s_wl_phase = -1, s_wl_verify = 0;
 extern volatile int g_ab_phase;
 static unsigned long long s_wl_checked, s_wl_bad;
@@ -2151,9 +2152,14 @@ static void gcm_walk_lean_init(void)
     const char* ph = getenv("WALK_LEAN_PHASE");
     const char* v = getenv("WALK_LEAN_VERIFY");
     s_wl_phase = (ph && (*ph == '0' || *ph == '1')) ? *ph - '0' : -1;
-    s_wl_on = ((e && *e == '1') || s_wl_phase >= 0) && !getenv("TCONST_FIFO");
+#if TARGET_OS_IPHONE
+    const int def = 1;
+#else
+    const int def = 0;
+#endif
+    s_wl_on = ((e ? *e == '1' : def) || s_wl_phase >= 0) && !getenv("TCONST_FIFO");
     s_wl_verify = v && *v == '1';
-    fprintf(stderr, "[GCM] plain method headers straight to the engine block %s%s%s (WALK_LEAN=1 on)%c",
+    fprintf(stderr, "[GCM] plain method headers straight to the engine block %s%s%s (WALK_LEAN=0 off, =1 on)%c",
             s_wl_on ? "on" : "off", s_wl_phase >= 0 ? (s_wl_phase ? ", odd A/B phases" : ", even A/B phases") : "",
             s_wl_verify ? ", verify" : "", 10);
 }
