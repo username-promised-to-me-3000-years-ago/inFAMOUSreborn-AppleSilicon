@@ -2274,7 +2274,45 @@ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
 
 /* ---- pipelines ----------------------------------------------------------- */
 
-static u32 eng_vtex_mask_of(const rsx_dispatch* r)
+#if defined(__APPLE__)
+/* RSX trim 7 switches (Apple): NAME (default on; NAME=0 = the old path),
+ * NAME_PHASE=0|1 (A/B test: on only in PS3_AB phases of that parity),
+ * NAME_VERIFY=1 (runs the old path too on every use and logs
+ * "N checked, M differ" at 1k, 2k, 4k ...; M must be 0). */
+typedef struct { const char* name; int on, phase, verify; u64 n, bad; } eng_t7;
+static void eng_t7_init(eng_t7* t)
+{
+    char k[64];
+    const char* e = getenv(t->name);
+    snprintf(k, sizeof k, "%s_PHASE", t->name);
+    const char* p = getenv(k);
+    snprintf(k, sizeof k, "%s_VERIFY", t->name);
+    const char* v = getenv(k);
+    t->phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+    t->verify = v && *v && *v != '0';
+    t->on = t->phase >= 0 ? 1 : !(e && *e == '0');
+    if (!t->on || t->phase >= 0 || t->verify)
+        fprintf(stderr, "[rsx engine] %s %s%s%s\n", t->name, t->on ? "on" : "off",
+                t->phase >= 0 ? (t->phase ? ", odd A/B phases" : ", even A/B phases") : "",
+                t->verify ? ", verify" : "");
+}
+static inline int eng_t7_on(eng_t7* t)
+{
+    if (__builtin_expect(t->on == -2, 0)) eng_t7_init(t);
+    if (!t->on) return 0;
+    return t->phase < 0 || (g_ab_phase & 1) == t->phase;
+}
+static void eng_t7_note(eng_t7* t, int bad)
+{
+    ++t->n;
+    if (bad) ++t->bad;
+    if (t->n >= 1024u && (t->n & (t->n - 1u)) == 0)
+        fprintf(stderr, "[rsx engine] %s_VERIFY: %llu checked, %llu differ\n", t->name,
+                (unsigned long long)t->n, (unsigned long long)t->bad);
+}
+#endif
+
+static u32 eng_vtex_mask_full(const rsx_dispatch* r)
 {
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
@@ -2284,6 +2322,30 @@ static u32 eng_vtex_mask_of(const rsx_dispatch* r)
     }
     return mask;
 }
+#if defined(__APPLE__)
+/* VTEX_LEAN (Apple, RSX trim 7): the vertex texture mask needs only CONTROL0
+ * bit 31 and the two halves of IMAGE_RECT of each unit (rsx_dispatch.c:
+ * unit block at 0x0900 + unit * 0x20, CONTROL0 at +0x0C, IMAGE_RECT at
+ * +0x18), not four full out-of-line unit decodes per draw (~1.1% of the Mac
+ * RSX thread). VTEX_LEAN=0 decodes the units again (old); _PHASE; _VERIFY. */
+static eng_t7 s_t7_vtex = { "VTEX_LEAN", -2, -1, 0, 0, 0 };
+static u32 eng_vtex_mask_of(const rsx_dispatch* r)
+{
+    if (!eng_t7_on(&s_t7_vtex)) return eng_vtex_mask_full(r);
+    u32 mask = 0;
+    for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
+        const u32 base = 0x0900u + u * 0x20u;
+        const u32 c0 = rsx_dsp_reg(r, base + 0x0Cu);
+        const u32 rect = rsx_dsp_reg(r, base + 0x18u);
+        if ((c0 >> 31) && (rect >> 16) && (rect & 0xFFFFu)) mask |= 1u << u;
+    }
+    if (__builtin_expect(s_t7_vtex.verify, 0))
+        eng_t7_note(&s_t7_vtex, mask != eng_vtex_mask_full(r));
+    return mask;
+}
+#else
+static u32 eng_vtex_mask_of(const rsx_dispatch* r) { return eng_vtex_mask_full(r); }
+#endif
 static u32 eng_vtex_mask(void) { return eng_vtex_mask_of(&g.rsx); }
 
 /* PROG_MEMO: what the per-draw program scans derive from the program bytes --
