@@ -306,8 +306,81 @@ static void vtx_const_fold(rsx_dispatch* rsx, u32 m, u32 arg)
  * order. Same result as rsx_dispatch_method on each word (regs, seen, load
  * pointer, constants, constants_gen), without the per-word decode. The caller
  * keeps RSX_CONST_LOG runs on the per-word path. Only the Apple build calls it. */
+#if defined(__APPLE__)
+/* TC_DSP_VEC (Apple, default on): the loop below with the load slot read once.
+ * Every word after a leading SET_TRANSFORM_CONSTANT_LOAD lands at
+ * constants[load + w/4][w%4], i.e. at float (load*4 + w) of constants[][]:
+ * one run of consecutive words (clipped at slot 512, as the slot test does).
+ * So: byte-swap each word into regs[] and into that run, and add the number
+ * of words that changed to constants_gen. Same stores, same generation; the
+ * old loop wrote them one by one, re-reading the load slot (regs[] may alias
+ * constants[] for the compiler) per word: ~4.5% of the RSX thread. A load
+ * slot of 512 or more (unsigned wrap-around in the old slot sum) takes the
+ * old loop. TC_DSP_VEC=0 = old loop, TC_DSP_VEC_PHASE=0|1 only in A/B phases
+ * of that parity; PS3RECOMP_ENGINE_TC_VERIFY=1 checks it (against the
+ * per-word rsx_dispatch_method). */
+static int s_tcv_on = -1, s_tcv_phase = -1;
+extern volatile int g_ab_phase;
+
+static void tcv_init(void)
+{
+    const char* e = getenv("TC_DSP_VEC");
+    s_tcv_on = !(e && *e == '0');
+    e = getenv("TC_DSP_VEC_PHASE");
+    s_tcv_phase = (e && (*e == '0' || *e == '1')) ? *e - '0' : -1;
+    if (!s_tcv_on || s_tcv_phase >= 0)
+        fprintf(stderr, "[rsx engine] constant block store vectorised %s%s\n", s_tcv_on ? "on" : "off",
+                s_tcv_phase < 0 ? "" : (s_tcv_phase ? ", odd A/B phases" : ", even A/B phases"));
+}
+
+static inline u32 tcv_be32(const u8* p)
+{
+    u32 v; memcpy(&v, p, 4);
+    return __builtin_bswap32(v);
+}
+
+/* 1 = done; 0 = the old loop must do the block. */
+static int tcv_block(rsx_dispatch* rsx, u32 method, const u8* be_words, u32 count)
+{
+    if (method < M_VP_UPLOAD_CONST_ID || method + 4u * count > M_VP_UPLOAD_CONST + 32u * 4u) return 0;
+    u32 i0 = 0;
+    u32 load = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
+    if (method == M_VP_UPLOAD_CONST_ID && count) {
+        load = tcv_be32(be_words);
+        i0 = 1;
+    }
+    if (load >= RSX_DSP_NUM_CONSTANTS) return 0;
+    if (i0) rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] = load;
+    const u32 n = count - i0;
+    if (!n) return 1;
+    const u32 m0 = method + 4u * i0;                       /* >= 0x1F00 */
+    const u8* const src = be_words + 4u * i0;
+    u32* const __restrict regs = &rsx->regs[m0 >> 2];
+    const u32 base = load * 4u + ((m0 - M_VP_UPLOAD_CONST) >> 2);
+    const u32 lim = RSX_DSP_NUM_CONSTANTS * 4u;
+    const u32 nc = base >= lim ? 0u : (base + n > lim ? lim - base : n);
+    u32* const __restrict c = &rsx->constants[0][0] + base;
+    u32 changed = 0;
+    for (u32 k = 0; k < nc; k++) {
+        const u32 v = tcv_be32(src + 4u * k);
+        regs[k] = v;
+        changed += c[k] != v;
+        c[k] = v;
+    }
+    for (u32 k = nc; k < n; k++) regs[k] = tcv_be32(src + 4u * k);
+    rsx->constants_gen += changed;
+    return 1;
+}
+#endif
+
 void rsx_dispatch_const_block(rsx_dispatch* rsx, u32 method, const u8* be_words, u32 count)
 {
+#if defined(__APPLE__)
+    if (__builtin_expect(s_tcv_on < 0, 0)) tcv_init();
+    if (s_tcv_on && (s_tcv_phase < 0 || (g_ab_phase & 1) == s_tcv_phase) &&
+        tcv_block(rsx, method, be_words, count))
+        return;
+#endif
     for (u32 i = 0; i < count; i++) {
         const u32 m = method + 4u * i;
         const u32 arg = ((u32)be_words[4u * i] << 24) | ((u32)be_words[4u * i + 1] << 16) |
