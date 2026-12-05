@@ -2726,7 +2726,7 @@ static void eng_guest_hlsl(const u8* vp_uc, u32 vp_instrs, const u8* fp_uc, u32 
  * (shader_prefetch), which makes the functions on worker threads. A guess is
  * only a hint: the backend hands a pipeline a worker's function only for the
  * same HLSL text (byte for byte), so a wrong guess costs CPU, never a pixel.
- * One scan per put the game publishes. Logs [lookahead]. */
+ * One scan per put the game publishes (and per frame). Logs [lookahead]. */
 static rsx_fifo_scan_fn s_la_scan;
 void rsx_draw_engine_set_fifo_scanner(rsx_fifo_scan_fn fn) { s_la_scan = fn; }
 
@@ -2738,7 +2738,7 @@ static int  s_la_on = -1;
 static u64  s_la_seen[ENG_LA_SEEN];
 static u32  s_la_seen_n;
 static rsx_dispatch* s_la_dsp;
-static u32  s_la_put, s_la_have_put, s_la_built_now;
+static u32  s_la_put, s_la_frame, s_la_have_put, s_la_built_now;
 static char s_la_vs[256 * 1024], s_la_ps[256 * 1024];
 typedef struct {
     u32 vstart, vinstrs, floc, foff, fsize, ok;
@@ -2914,9 +2914,14 @@ static void eng_la_run(void)
 {
     u32 put = 0;
     (void)s_la_scan(eng_la_word, NULL, 0, &put);   /* the put only */
-    if (s_la_have_put && put == s_la_put) { s_la_st.skip_put++; return; }
+    /* Same put in the same frame: those words were looked at. A new frame
+     * scans again even at the same put: this game's ring has the same shape
+     * every frame (calls into per-frame buffers, then a jump back), so put
+     * often comes back to the same offset with new words behind it. */
+    if (s_la_have_put && put == s_la_put && g.frames == s_la_frame) { s_la_st.skip_put++; return; }
     s_la_have_put = 1;
     s_la_put = put;
+    s_la_frame = g.frames;
     if (!s_la_dsp && !(s_la_dsp = (rsx_dispatch*)malloc(sizeof *s_la_dsp))) return;
     const double t0 = eng_la_ms();
     memcpy(s_la_dsp, &g.rsx, sizeof *s_la_dsp);
