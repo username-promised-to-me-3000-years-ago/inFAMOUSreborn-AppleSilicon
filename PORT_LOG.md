@@ -4,7 +4,8 @@ Read this first every session. Newest entry on top.
 
 ## Now
 
-- **Latest (12-05):** see entries "2026-12-05 (morning)" and "(night)".
+- **Latest (12-05):** see entries "2026-12-05 (late morning)", "(morning)" and "(night)".
+  - Late morning: RSX trims round 5 (TC_DSP_VEC, DRAW_WORD_LEAN) iPad +1.1%, exact; WALK_LEAN opt-in.
   - Morning: lean SPU write-back drops now default (iPad +2.9%, build vs build), wake trims (+0.4%),
     shader lookahead halves cold-start freezes on the iPad; `--hdl`, V242A_NAP / SERIAL rejected.
   - M5: 3D brightness fixed (`TXF_ALPHA`), grey ring fixed (`MRT_MASKS`).
@@ -176,6 +177,28 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 
 ---
 
+
+## 2026-12-05 (late morning) — RSX trims round 5 on the iPad: +1.1%
+
+Helper notes: `$WORK_DIR/notes/rsx5.md`. Mac measure: RSX thread CPU per flip
+(`notes/rsx5-tools/ab_rsx.sh`, `thrcpu_sum.py`; A/A control +0.21% ± 0.30%).
+
+- **Three exact trims on the RSX FIFO thread (Apple, on except WALK_LEAN):**
+  - `TC_DSP_VEC` (ae8d2c1): engine constant blocks stored as one run. TC_VERIFY 71 M blocks, 0 differ.
+    Mac RSX CPU/flip -3.18%.
+  - `DRAW_WORD_LEAN` (74ecfc8): BEGIN_END, DRAW_INDEX_ARRAY and the index array words inline.
+    359 M words, 0 differ. Mac -3.95%.
+  - `WALK_LEAN` (97ae1c3): plain method block headers skip the walker's test chain. 591 M blocks,
+    0 differ. Mac -0.8 to -2.7%, but lower Mac flips/s in its phases (3 of 3, busy Mac, no
+    mechanism found). **Default off** since d81ead4.
+- **iPad in-run A/B of all three together (36bf4ab app), both halves:**
+  - A (`_PHASE=1`): +0.56 ± 0.10; B (`_PHASE=0`): -0.42 ± 0.08.
+  - Effect **+0.49 fps (+1.1%)**, about 45-46 fps (iPad in a slower state today).
+  - Runs `20261205-075506-ipad-rsx5a`, `20261205-080443-ipad-rsx5b`.
+- **iPad A/B of WALK_LEAN alone, pair 1:** A +0.02 ± 0.09, B -0.34 ± 0.19: effect +0.18 fps
+  (+0.4%), weak. Pair 2 (reversed order) running to decide the default.
+- New default build (36bf4ab, lean SPU drops, WALK_LEAN on) is on the iPad and the iPhone
+  (iPhone not opened).
 
 ## 2026-12-05 (morning) — Wake trims on iPad, --hdl rejected, shader lookahead fixes, --dwb, cold shader test
 
