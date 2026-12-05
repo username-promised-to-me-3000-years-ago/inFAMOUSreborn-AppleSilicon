@@ -167,6 +167,72 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 ---
 
 
+## 2026-12-05 (night) — M5 brightness and MRT fixes, CPU trims rounds 2–3, sync audit, chains form, iPad soak
+
+Four helpers worked in parallel (user's OK to use more usage). Notes in
+`$WORK_DIR/notes/` (`bright.md`, `golden2.md`, `cpu.md`, `cpu3.md`, `sync2.md`, `lead.md`).
+
+- **M5 "3D too bright" fixed (3035f34, `TXF_ALPHA`, Apple, on):**
+  - Cause: the BIASED (bx2) texture expand did RGB only. RPCS3 expands every
+    remapped channel, alpha too. The sun shader reads the normal target's alpha
+    as an ambient factor, so it got 0.5+a/2 instead of a: a grey lift of +25..35.
+  - Tutorial f013500: on 71,50,41 (RMSE 0.076), off 96,74,64 (0.126), RPCS3 70,49,40.
+  - iPad shot matches RPCS3 08 by eye.
+  - Windows D3D12 has the same RGB-only expand. Not changed: needs the user's OK.
+  - New test switches: `PS3RECOMP_ENGINE_TRACE_FILE=<path>` (file exists = trace the next
+    frame, then deleted), `PS3RECOMP_ENGINE_FP_UCODE=<dir>` (fragment program ucode).
+- **M5 golden scenes round 2 (9db8298 `MRT_MASKS`, c6abd4c `DRAW_SKIP_PS`):**
+  - Logos, title, wake cutscene, pause menu match RPCS3 (RMSE 0.02–0.14;
+    the differences are the US legal line and the port's two extra menu rows).
+  - Bright grey ring round Cole's platform: the engine gave every MRT target
+    target A's colour mask and blend. G-buffer decals wrote the normal target's
+    alpha (material data). D3D12 already had per-target masks (v90/v91).
+    `MRT_MASKS` (Apple, default 1; 0 = old) ports it. Ring gone; 08 RMSE 0.07 -> 0.06.
+  - `DRAW_SKIP_PS=<hex,...>` (test): drops every draw of those fragment programs.
+  - Car paint colours differ from RPCS3: the game picks them (vertex constants),
+    not a graphics bug.
+- **CPU trims round 2 (all exact, each `=0` = old path, `_PHASE` for A/B):**
+  - eac7063 `PPU_FAST_TLS` (ps3_indirect_call thread-locals through a hot block),
+    60ae137 drain inline (compile-time `-DSPU_DRAIN_INL_OLD` = old),
+    2b766e3 `SPU_DP_FPCR` (SPU double ops: one FPCR read, write on change),
+    e962b71 `SPU_IBF_MEMO` (`_VERIFY=1`), 4648944 `DEP_GATE`.
+  - iPad in-run A/B, all four together: **+0.23 ± 0.08 fps (+0.6 %)**
+    (`runs/20261204-235326-ipad-cputrims`).
+- **CPU trims round 3 (exact):** a6ccc83 `SPU_CMD_LEAN` (plain MFC GET/PUT and tag
+  update straight from spu_wrch; `_VERIFY=1`: 264M checked, 0 differ),
+  f57b6d5 `SPU_RDCH_LEAN`, d5c1115 `SPU_DRAIN_HP`. Mac profile: DMA path self
+  ~4.7 % -> ~4.0 %. iPad A/B not run yet.
+- **SPU merge chains form:** `PORT_SPU_MERGE_ARGS=--chains` (single-entry chains
+  merged too). iPad in-run A/B **+0.48 ± 0.07 fps (+1.1 %)** and again
+  **+0.50 ± 0.16 (+1.4 %)**.
+- **iPad slow spell:** after ~1 h of runs the iPad drops from 44–55 to 36–40 fps
+  with thermal state 0. Same with every new path off
+  (`runs/20261205-000312-ipad-ctl-oldpath`). Device state, not code.
+  Compare only paired or adjacent runs.
+- **M6 sync audit (TSAN, see `sync2.md`):**
+  - New test `ps3recomp/tests/lwsync_stress` (ee21182): drives the real
+    lwmutex / lwcond HLE (4 modes). sync_stress test7: event flags (f07f81d).
+  - TSAN: 302–437 warnings before, 0 in 8 seeds after, every suite.
+  - Real bugs fixed: sys_spinlock 8-byte exchange on a 4-byte word (6f118a2),
+    lwcond strict lazy init order (4eb4a13), event flag timed wait did not
+    re-check the bits on timeout (6a0bc14, POSIX only), arm64 release fence
+    before the RSX publishes get, reference and labels (a814208).
+  - Windows has the same event-flag timeout gap. Not changed (Windows rule).
+- **30 min iPad soak (scripted play, pause menu every 190 s):** no crash,
+  no `[stallbt]`. Memory grows ~12 MB/min (see below).
+
+- **Chains are now the default (af0df00):** `spu_merge.py` merges chains unless
+  `--no-chains`. Default output = old `--chains` output byte for byte;
+  `--no-chains` = old default byte for byte. Mac save/load with chains
+  (`runs/20261205-010412-sschains2`): save ok (36 threads), load done, 36 threads
+  resumed, flips go on. Note: a save takes 6–19 s on this loaded Mac; a
+  `MENU_SCRIPT` load less than ~20 s after a save cuts the save off (empty `.part`).
+- **iPad memory growth (open):** the 30 min soak lost ~11.7 MB/min of headroom
+  (`runs/20261205-001228-ipad-soak30`). Same with `PS3RECOMP_ENGINE_GEO_MB=32`
+  (12.3 MB/min, `runs/20261205-004501-ipad-mem-geo32`), so not the geometry memo.
+  New `IOS_MEM_DETAIL=1` (d5f57d7) splits the footprint (Metal, malloc, guest
+  resident, graphics ledger, internal, compressed) to find it.
+
 ## 2026-12-04 (late) — iPhone test of the latest build; saved shaders kept across builds
 
 - **iPhone 16 Pro (user played it, two plays, 450p + MetalFX, shadows near):**
