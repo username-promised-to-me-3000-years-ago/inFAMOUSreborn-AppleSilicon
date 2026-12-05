@@ -126,6 +126,9 @@ struct rsx_dispatch {
     u32 vp[RSX_DSP_VP_WORDS];         /* transform (vertex) program words   */
     u32 constants[RSX_DSP_NUM_CONSTANTS][4]; /* vec4 f32 bit patterns       */
     u64 constants_gen;                /* bumped by a constants[] write (Apple: only a change) */
+#if defined(__APPLE__)
+    u64 vp_gen;                       /* bumped by a vp[] change (VP_GEN, rsx_draw_engine.c) */
+#endif
 
     rsx_dispatch_sink sink;
 

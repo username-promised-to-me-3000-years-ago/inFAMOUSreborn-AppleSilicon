@@ -148,6 +148,9 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
     memset(rsx, 0, sizeof(*rsx));
     if (sink)
         rsx->sink = *sink;
+#if defined(__APPLE__)
+    rsx->vp_gen = 1;
+#endif
 
     /* s31 (scratch/s31_blue_emitter.md): the nv40 RESET DEFAULT for
      * COLOR_MASK is all-channels-on (RPCS3 rsx_methods.cpp:345,983 seeds
@@ -242,6 +245,9 @@ void rsx_dispatch_seed_transform_program(rsx_dispatch* rsx, const u32* words, u3
     if (count > RSX_DSP_VP_WORDS)
         count = RSX_DSP_VP_WORDS;
     memcpy(rsx->vp, words, count * sizeof(u32));
+#if defined(__APPLE__)
+    rsx->vp_gen++;
+#endif
 }
 
 void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, u32 count)
@@ -455,8 +461,12 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
         u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
         const u32 pos = *load * 4 + lane;
-        if (pos < RSX_DSP_VP_WORDS)
+        if (pos < RSX_DSP_VP_WORDS) {
+#if defined(__APPLE__)
+            if (rsx->vp[pos] != arg) rsx->vp_gen++;
+#endif
             rsx->vp[pos] = arg;
+        }
         if (lane == 3)
             (*load)++;
         return;

@@ -2302,6 +2302,9 @@ typedef struct {
     u32 in_mask;
     u8  mask_ok, hash_ok;
     u64 hash;                   /* XXH3 of the program, pipeline-key seed */
+#if defined(__APPLE__)
+    u64 vgen;                   /* VP_GEN: g.rsx.vp_gen the bytes were last seen equal at; 0 = none */
+#endif
 } eng_vp_memo;
 typedef struct {
     u32 loc, off, size;         /* size 0 = empty */
@@ -2350,6 +2353,40 @@ static int eng_memo_store(u8** bytes, u32* cap, const u8* src, u32 n)
     return 1;
 }
 
+#if defined(__APPLE__)
+/* VP_GEN (Apple, RSX trim 6): the vertex program words live in g.rsx.vp, and
+ * every write that changes one bumps g.rsx.vp_gen (rsx_dispatch.c: the upload
+ * window and the seed; rsx_dispatch_init starts it at 1). A memo entry whose
+ * bytes were seen equal at the current generation is still equal, so the
+ * per-draw memcmp of the program (up to 8 KB) is skipped. Tags are dropped
+ * wherever g.rsx.vp changes without a bump: engine start (memset) and a
+ * save-state restore (eng_vp_memo_untag). VP_GEN=0: memcmp every draw (old);
+ * VP_GEN_PHASE=0|1 (A/B test); VP_GEN_VERIFY=1 runs the memcmp on every
+ * generation hit too and logs "N checked, M differ" (M must be 0). */
+static int s_vpg_on = -2, s_vpg_phase = -1, s_vpg_verify;
+static int eng_vp_gen_on(void)
+{
+    if (__builtin_expect(s_vpg_on == -2, 0)) {
+        const char* e = getenv("VP_GEN");
+        const char* p = getenv("VP_GEN_PHASE");
+        const char* v = getenv("VP_GEN_VERIFY");
+        s_vpg_phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
+        s_vpg_on = s_vpg_phase >= 0 ? 1 : !(e && *e == '0');
+        s_vpg_verify = v && *v && *v != '0';
+        if (!s_vpg_on || s_vpg_phase >= 0 || s_vpg_verify)
+            fprintf(stderr, "[rsx engine] VP_GEN %s%s%s\n", s_vpg_on ? "on" : "off",
+                    s_vpg_phase >= 0 ? (s_vpg_phase ? ", odd A/B phases" : ", even A/B phases") : "",
+                    s_vpg_verify ? ", verify" : "");
+    }
+    if (!s_vpg_on) return 0;
+    return s_vpg_phase < 0 || (g_ab_phase & 1) == s_vpg_phase;
+}
+static void eng_vp_memo_untag(void)
+{
+    for (u32 i = 0; i < RSX_DSP_VP_INSTR; i++) s_vp_memo[i].vgen = 0;
+}
+#endif
+
 /* The memo entry for the vertex program at slot start, or NULL (memo off, no
  * END instruction, out of memory): the caller then scans as before. */
 static eng_vp_memo* eng_vp_memo_get(u32 start, const u8* uc)
@@ -2357,7 +2394,25 @@ static eng_vp_memo* eng_vp_memo_get(u32 start, const u8* uc)
     if (!eng_prog_memo_on()) return NULL;
     const u32 max_bytes = (RSX_DSP_VP_INSTR - start) * 16u;
     eng_vp_memo* m = &s_vp_memo[start];
+#if defined(__APPLE__)
+    if (m->instrs && m->vgen && m->vgen == g.rsx.vp_gen && eng_vp_gen_on()) {
+        if (__builtin_expect(s_vpg_verify, 0)) {
+            static u64 n, bad;
+            ++n;
+            if (memcmp(uc, m->bytes, (size_t)m->instrs * 16u) != 0) ++bad;
+            if (n >= 1024u && (n & (n - 1u)) == 0)
+                fprintf(stderr, "[rsx engine] VP_GEN_VERIFY: %llu checked, %llu differ\n",
+                        (unsigned long long)n, (unsigned long long)bad);
+        }
+        if (eng_prog_verify_on())
+            eng_prog_verify("vp length", m->instrs, rsx_vp_program_size_instrs(uc, max_bytes));
+        return m;
+    }
+#endif
     if (m->instrs && !memcmp(uc, m->bytes, (size_t)m->instrs * 16u)) {
+#if defined(__APPLE__)
+        m->vgen = g.rsx.vp_gen;
+#endif
         if (eng_prog_verify_on())
             eng_prog_verify("vp length", m->instrs, rsx_vp_program_size_instrs(uc, max_bytes));
         return m;
@@ -2367,6 +2422,9 @@ static eng_vp_memo* eng_vp_memo_get(u32 start, const u8* uc)
     const u32 instrs = rsx_vp_program_size_instrs(uc, max_bytes);
     if (!instrs || !eng_memo_store(&m->bytes, &m->cap, uc, instrs * 16u)) return NULL;
     m->instrs = instrs;
+#if defined(__APPLE__)
+    m->vgen = g.rsx.vp_gen;
+#endif
     return m;
 }
 
@@ -5973,6 +6031,9 @@ int rsx_draw_engine_init(u32 width, u32 height)
     sink.immediate        = sink_immediate;
     sink.flip             = sink_flip;
     rsx_dispatch_init(&g.rsx, &sink);
+#if defined(__APPLE__)
+    eng_vp_memo_untag();    /* g.rsx.vp was cleared without a generation bump */
+#endif
     g.ready = 1;
     fprintf(stderr, "[rsx engine] register-file draw engine up (%ux%u)\n",
             g.width, g.height);
@@ -6167,5 +6228,6 @@ void rsx_draw_engine_ss_blobs(void (*add)(const char*, void*, size_t))
 void rsx_draw_engine_ss_restore(void)
 {
     g.rsx.constants_gen++;   /* nothing the backend holds matches it */
+    eng_vp_memo_untag();     /* g.rsx.vp (and vp_gen) came from the file */
 }
 #endif
