@@ -10,6 +10,20 @@
 #include <string.h>
 #include <stdlib.h>               /* getenv */
 
+/* Event flag log caps and once-read diagnostic switches: several guest threads reach them at once.
+ * Off Windows they are relaxed atomics (same ldr/str on arm64; ThreadSanitizer sees them, see
+ * tests/sync_stress test7). Windows keeps the plain accesses. */
+#ifdef _WIN32
+#define EVF_LOG_CAP(c, max) ((c) < (max) && (c)++ < (max))
+#define EVF_PEEK(f)         (f)
+#define EVF_SET(f, v)       ((f) = (v))
+#else
+#define EVF_LOG_CAP(c, max) (__atomic_load_n(&(c), __ATOMIC_RELAXED) < (max) && \
+                             __atomic_fetch_add(&(c), 1, __ATOMIC_RELAXED) < (max))
+#define EVF_PEEK(f)         __atomic_load_n(&(f), __ATOMIC_RELAXED)
+#define EVF_SET(f, v)       __atomic_store_n(&(f), (v), __ATOMIC_RELAXED)
+#endif
+
 /* Recorded by sys_spu_thread_initialize (lv2_register.c): the SPURS kernel
  * context EA the title's SPU task runtime is dispatched against. */
 uint32_t g_ydkj_spurs_ctx_ea = 0;
@@ -1281,9 +1295,9 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     uint64_t bitpat     = LV2_ARG_U64(ctx, 1);
     uint32_t mode       = LV2_ARG_U32(ctx, 2);
     uint32_t result_addr = LV2_ARG_PTR(ctx, 3);
-    { static int n=0; if(n < 30 && n++<30) fprintf(stderr,"[WAIT] event_flag_wait(flag=%u pat=0x%llX mode=%u)\n", flag_id,(unsigned long long)bitpat,mode); }
+    { static int n=0; if(EVF_LOG_CAP(n, 30)) fprintf(stderr,"[WAIT] event_flag_wait(flag=%u pat=0x%llX mode=%u)\n", flag_id,(unsigned long long)bitpat,mode); }
     uint64_t timeout_us = LV2_ARG_U64(ctx, 4);
-    { static int _w=0; if ((_w < 40 && _w++ < 40)) fprintf(stderr, "[WAIT] event_flag_wait(flag=%u bits=0x%llX timeout=%llu)\n", flag_id, (unsigned long long)bitpat, (unsigned long long)timeout_us); }
+    { static int _w=0; if (EVF_LOG_CAP(_w, 40)) fprintf(stderr, "[WAIT] event_flag_wait(flag=%u bits=0x%llX timeout=%llu)\n", flag_id, (unsigned long long)bitpat, (unsigned long long)timeout_us); }
     /* SPU-completion shim (targeted): the main thread spins in func_003319D0 until
      * *(r29+0x24) (a completion counter the SPU would increment) reaches the target
      * *(r29). Since we don't yet run the SPU workload, satisfy that counter so the
@@ -1313,7 +1327,8 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
      * NEVER-CREATED flag -> ESRCH each time. Test whether returning CELL_OK
      * (as if the flag were set) breaks the spin and lets the game progress into
      * real render code. Diagnostic only; identifies whether the spin is the gate. */
-    { static int s_f = -1; if (s_f < 0) s_f = getenv("PS3_EVF_OK_IF_MISSING") ? 1 : 0;
+    { static int s_fv = -1; int s_f = EVF_PEEK(s_fv);
+      if (s_f < 0) { s_f = getenv("PS3_EVF_OK_IF_MISSING") ? 1 : 0; EVF_SET(s_fv, s_f); }
       if (s_f && !g_sys_event_flags[flag_id-1].active) {
         static int _n=0; if((_n < 4 && _n++ < 4)) fprintf(stderr,"[evt] PS3_EVF_OK_IF_MISSING: flag=%u -> return CELL_OK (break spin)\n", flag_id);
         if (result_addr != 0) { write_be32(result_addr, (uint32_t)(bitpat>>32)); write_be32(result_addr+4, (uint32_t)bitpat); }
@@ -1342,7 +1357,13 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
 #endif
         return (int64_t)(int32_t)CELL_ESRCH;
     }
+#ifdef _WIN32
     { static int _a=0; if((_a < 8 && _a++ < 8)) fprintf(stderr,"[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\n", flag_id,(unsigned long long)f->pattern,(unsigned long long)bitpat); }
+#else
+    { static int _a=0; if(EVF_LOG_CAP(_a, 8)) {   /* the pattern is written under f->lock */
+        pthread_mutex_lock(&f->lock); const uint64_t pv = f->pattern; pthread_mutex_unlock(&f->lock);
+        fprintf(stderr,"[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\n", flag_id,(unsigned long long)pv,(unsigned long long)bitpat); } }
+#endif
 
     if (bitpat == 0)
         return (int64_t)(int32_t)CELL_EINVAL;
@@ -1352,7 +1373,8 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
      * so boot stalls on a black screen. Force-satisfy the wait (set the awaited
      * bits) to see if the game advances into its real render/content code. Blunt;
      * identifies the gate. */
-    { static int s_fe = -1; if (s_fe < 0) s_fe = getenv("PS3_EVF_FORCE") ? 1 : 0;
+    { static int s_fev = -1; int s_fe = EVF_PEEK(s_fev);
+      if (s_fe < 0) { s_fe = getenv("PS3_EVF_FORCE") ? 1 : 0; EVF_SET(s_fev, s_fe); }
       if (s_fe && f->active && !flag_check(f->pattern, bitpat, mode)) {
         static int _n = 0; if ((_n < 20 && _n++ < 20))
             fprintf(stderr, "[evt] PS3_EVF_FORCE: force-satisfy flag=%u bits=0x%llX mode=%u\n",
@@ -1442,6 +1464,10 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
         }
         while (!flag_check(f->pattern, bitpat, mode) && f->active) {
             int rc = pthread_cond_timedwait(&f->cv, &f->lock, &ts);
+            /* The bits can land just as the timeout fires: the wait is then satisfied (the event
+             * queue wait above does the same). Without the re-check it reported ETIMEDOUT with the
+             * bits set and not cleared. */
+            if (rc == ETIMEDOUT && flag_check(f->pattern, bitpat, mode)) break;
             if (rc == ETIMEDOUT) {
                 if (result_addr != 0) {
                     uint64_t* out = (uint64_t*)vm_to_host(result_addr);
@@ -1532,7 +1558,7 @@ int64_t sys_event_flag_set(ppu_context* ctx)
     uint32_t flag_id = LV2_ARG_U32(ctx, 0);
     uint64_t bitpat  = LV2_ARG_U64(ctx, 1);
 
-    { static int _n=0; if((_n < 200 && _n++ < 200)) fprintf(stderr,"[evt] flag_set(flag=%u bits=0x%llX)\n",
+    { static int _n=0; if(EVF_LOG_CAP(_n, 200)) fprintf(stderr,"[evt] flag_set(flag=%u bits=0x%llX)\n",
         flag_id,(unsigned long long)bitpat); }
 
     if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)
