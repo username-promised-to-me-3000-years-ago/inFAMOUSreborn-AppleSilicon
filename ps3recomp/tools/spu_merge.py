@@ -27,8 +27,10 @@ SPU_XFER as a function exit), spu_ibfast.py, spu_v200.py.
 
 Output: spu_recomp_rm.c beside spu_recomp.c, symbols <P>_rm_spu_*, pairs handed to the runtime with
 spu_rm_add_pairs (spu_channels.c; SPU_MERGE=0 serves the rc twin instead, SPU_MERGE_PHASE=0|1 for A/B).
-Usage: spu_merge.py <module dir> [--cap LINES] [--max N] [--chains] [--no-flush] [--no-cold] [--stats] [--heads]
---chains (stage 2, test): single-entry regions, so straight-line chains of pieces merge too (more code).
+Usage: spu_merge.py <module dir> [--cap LINES] [--max N] [--no-chains] [--no-flush] [--no-cold] [--stats] [--heads]
+Chains (default since 12-05): single-entry regions, so straight-line chains of pieces merge too (more code;
+iPad in-run A/B +1.1 % and +1.4 % over loop regions only). --no-chains: loop regions only (the first form).
+--chains is still accepted (no effect).
 """
 import os, re, sys, importlib.util, tempfile, shutil, subprocess
 
@@ -254,7 +256,7 @@ def build(path, cap, maxn, stats=False, chains=False, outname='spu_recomp_rm.c')
 def main():
     a = sys.argv[1:]
     cap = int(a[a.index('--cap') + 1]) if '--cap' in a else 1500
-    chains = '--chains' in a
+    chains = '--no-chains' not in a     # default on since 12-05; --chains accepted, no effect
     maxn = int(a[a.index('--max') + 1]) if '--max' in a else (64 if chains else 32)
     stats = '--stats' in a
     # --out <name>: file name beside spu_recomp.c (default spu_recomp_rm.c). A build with test arguments
