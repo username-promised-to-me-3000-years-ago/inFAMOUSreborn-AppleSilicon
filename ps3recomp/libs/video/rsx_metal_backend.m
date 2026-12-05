@@ -5993,6 +5993,50 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
     eng_tex_read(t, x, y, w, h, out, out_pitch);
 }
 
+/* The engine calls the backend on the RSX thread (frame clock), a plain
+ * pthread whose autorelease pool never drains. Every autoreleased object
+ * made there (descriptors from texture2DDescriptorWithPixelFormat, command
+ * buffers, blit encoders, compile errors, Metal's own temporaries) lived
+ * until the thread ended: ~400 texture descriptors a second on the Mac,
+ * the slow memory growth in long play. The callbacks that make such
+ * objects run inside a pool. ENG_ARPOOL=0 = old path (start only). */
+static int s_eng_arpool = -1;
+static inline int eng_arpool_on(void)
+{
+    if (__builtin_expect(s_eng_arpool < 0, 0)) {
+        const char* e = getenv("ENG_ARPOOL");
+        s_eng_arpool = !(e && *e == '0');
+    }
+    return s_eng_arpool;
+}
+#define ENG_ARP(call) do { if (eng_arpool_on()) { @autoreleasepool { call; } } else { call; } } while (0)
+
+static u32 eng_color_target_create_p(void* user, rsx_be_format fmt, u32 w, u32 h,
+                                     const void* seed, u32 seed_row_bytes)
+{ u32 r; ENG_ARP(r = eng_color_target_create(user, fmt, w, h, seed, seed_row_bytes)); return r; }
+static u32 eng_depth_target_create_p(void* user, u32 w, u32 h)
+{ u32 r; ENG_ARP(r = eng_depth_target_create(user, w, h)); return r; }
+static u32 eng_depth_snapshot_p(void* user, u32 depth, u32 w, u32 h)
+{ u32 r; ENG_ARP(r = eng_depth_snapshot(user, depth, w, h)); return r; }
+static u32 eng_depth_color_copy_p(void* user, u32 depth, u32 w, u32 h)
+{ u32 r; ENG_ARP(r = eng_depth_color_copy(user, depth, w, h)); return r; }
+static u32 eng_surface_copy_p(void* user, u32 surface, u32 dst)
+{ u32 r; ENG_ARP(r = eng_surface_copy(user, surface, dst)); return r; }
+static u32 eng_pipeline_create_p(void* user, const char* vs_hlsl, const char* ps_hlsl,
+                                 const rsx_be_render_state* rs,
+                                 const rsx_vertex_layout_plan* layout,
+                                 u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
+{
+    u32 r;
+    ENG_ARP(r = eng_pipeline_create(user, vs_hlsl, ps_hlsl, rs, layout, vertex_stride, rt_fmt, rt_count));
+    return r;
+}
+static void eng_readback_p(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+                           void* out, u32 out_pitch)
+{ ENG_ARP(eng_readback(user, surface, x, y, w, h, out, out_pitch)); }
+static void eng_present_p(void* user, u32 surface)
+{ ENG_ARP(eng_present(user, surface)); }
+
 static const rsx_draw_backend s_engine_backend = {
     .user                 = NULL,
     .init                 = eng_init,
@@ -6001,15 +6045,15 @@ static const rsx_draw_backend s_engine_backend = {
     .texture_create       = eng_texture_create,
     .texture_upload       = eng_texture_upload,
     .texture_release      = eng_obj_release,
-    .color_target_create  = eng_color_target_create,
+    .color_target_create  = eng_color_target_create_p,
     .color_target_release = eng_obj_release,
     .surface_view         = eng_surface_view,
-    .depth_target_create  = eng_depth_target_create,
+    .depth_target_create  = eng_depth_target_create_p,
     .depth_target_release = eng_obj_release,
-    .depth_snapshot       = eng_depth_snapshot,
-    .depth_color_copy     = eng_depth_color_copy,
-    .surface_copy         = eng_surface_copy,
-    .pipeline_create      = eng_pipeline_create,
+    .depth_snapshot       = eng_depth_snapshot_p,
+    .depth_color_copy     = eng_depth_color_copy_p,
+    .surface_copy         = eng_surface_copy_p,
+    .pipeline_create      = eng_pipeline_create_p,
     .pipeline_release     = eng_pipeline_release,
     .bind_targets         = eng_bind_targets,
     .bind_pipeline        = eng_bind_pipeline,
@@ -6024,8 +6068,8 @@ static const rsx_draw_backend s_engine_backend = {
     .draw                 = eng_draw,
     .clear_color          = eng_clear_color,
     .clear_depth_stencil  = eng_clear_depth_stencil,
-    .present              = eng_present,
-    .readback             = eng_readback,
+    .present              = eng_present_p,
+    .readback             = eng_readback_p,
     .arena_create         = eng_arena_create,
     .arena_retire         = eng_arena_retire,
     .draw_arena           = eng_draw_arena,
