@@ -4,7 +4,9 @@ Read this first every session. Newest entry on top.
 
 ## Now
 
-- **Latest (12-05):** see entry "2026-12-05 (night)".
+- **Latest (12-05):** see entries "2026-12-05 (morning)" and "(night)".
+  - Morning: lean SPU write-back drops now default (iPad +2.9%, build vs build), wake trims (+0.4%),
+    shader lookahead halves cold-start freezes on the iPad; `--hdl`, V242A_NAP / SERIAL rejected.
   - M5: 3D brightness fixed (`TXF_ALPHA`), grey ring fixed (`MRT_MASKS`).
     Golden scenes match RPCS3 by eye. More scenes in progress.
   - M6: TSAN clean on sync code (sync_stress, lwsync_stress). 30 min iPad soak: no crash.
@@ -174,6 +176,43 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 
 ---
 
+
+## 2026-12-05 (morning) — Wake trims on iPad, --hdl rejected, shader lookahead fixes, --dwb, cold shader test
+
+Helpers worked in parallel. Notes: `$WORK_DIR/notes/` (`cpu4.md`, `codegen.md`, `review5.md`, `shaderstall.md`).
+
+- **Wake trims (e8aa588 `MTX_TIMED_WAKE`, d57daf9 `CV_SKIP`, Apple, on):** iPad in-run A/B, both halves:
+  **+0.18 fps (+0.4 %)**. The off path is the old code, so the phases are fair. Kept.
+- **`--hdl` (lifted host_depth from the entry value) rejected:** in-run +3.0 %, but iPad ABBA build vs
+  build -0.8 fps (hdl 42.4 / 43.3, base 43.6 / 43.7). The in-run off path was an out-of-line slow path
+  (biased). Stays opt-in. Lesson: A/B such levers build vs build (`tools/ios_ab_apps.sh`).
+- **Second-opinion review (`notes/review5.md`):** wake trims sound. Shader lookahead: 4 fixes
+  (1e14356): program memo generation on VP upload; no scans when the backend is off or full;
+  BG_TRIM lets go of unused ready programs; workers check the cache file under `MSL_CACHE_VERIFY`.
+  Mac: verify 0 differ.
+- **Lookahead QoS (9f7a34c, `MSL_LA_BOOST`, on):** a frame-clock wait on a worker holds a pthread QoS
+  override on it (iOS RSX thread is user-interactive, workers user-initiated). Scheduling only.
+- **iPad cold shader test (empty cache, new salt, 380 s):** lookahead off vs on:
+  - worst freeze 7.3 s -> 3.7 s; time in gaps >= 100 ms 13.4 s -> 7.8 s;
+  - frame-clock shader time (translate + msl) 13.4 s -> 7.7 s; gameplay 42.0 -> 43.3 flips/s.
+  - Runs `20261205-060815-ipad-la-off`, `20261205-061501-ipad-la-on`.
+- **Lifted SPU code round 4: `--dwb` (7477494, 9b3bdd5, d8c49de, opt-in):** `spu_dwb.py` (guest register
+  liveness over the plain lifted job code) drops write-backs of registers dead at a hop, exit or call
+  target. 13.7 % of merged write-backs gone (38261 of 280190). Verify (`SPU_RM_DWB_VERIFY=1`, poison
+  + entry check): 1.43 G checks, 0 differ. Each changed function keeps its old body beside the new one
+  (entry dispatch), so merged code ~2x and iPad app +13 MB.
+- **`--dwb-lean` (f9268a9, opt-in):** same drops in place, no old body, no switch (app 153.0 MB, base 153.2).
+- **iPad build vs build (base / dwb / lean), gameplay 150-250 s, order base dwb lean lean dwb base:**
+  - base 42.4 / 42.0, dwb 41.8 / 42.8, lean 43.4 / 43.5 flips/s (lean with `MSL_LA_BOOST=0`, so only the drops differ).
+  - lean +1.25 fps (+3.0%) vs base; both lean runs above both base runs. dwb = base (its gain lost to 2x code + entry dispatch).
+  - Confirm run, lean at the ends (lean base base lean): 43.6 / 41.3 / 42.9 / 43.0. Lean +1.2 fps again.
+  - All 4 runs: lean 43.4 avg vs base 42.15: **+1.2 fps (+2.9%)**. iPad shots: gameplay right.
+  - **Default since 36bf4ab.** `--no-dwb` = old output (byte-identical, all 21 modules); new default =
+    `--dwb-lean` output (byte-identical). `--hopk`, `--no-flush`, `--no-cold` keep their old output.
+- **SPURS idle switches V242A_NAP / V242A_SERIAL (iPad factorial in-run, both halves):** both stay off.
+  - SERIAL: -12.8 fps (-30%; A -12.48 ± 0.12, B -13.06 ± 0.16). Kernels in series starve the frame.
+  - NAP: +0.12 fps within pairs (A +0.07, B +0.18), noise ~0.2. No effect, same as b944.
+  - iPad was slow this run (41 fps with SERIAL off), so paired numbers only.
 
 ## 2026-12-05 (night) — M5 brightness and MRT fixes, CPU trims rounds 2–3, sync audit, chains form, iPad soak
 
