@@ -1912,6 +1912,100 @@ static inline int gcm_state_word(rsx_state* st, u32 m, u32 d)
     }
     return 0;
 }
+
+/* DRAW_WORD_LEAN (Apple, default on): the four draw words that are ~78% of the
+ * subchannel-0 words gcm_state_word leaves to rsx_process_method (rsx5 [mhist],
+ * gameplay: BEGIN_END 27%, DRAW_INDEX_ARRAY 24%, INDEX_ARRAY_ADDRESS / _DMA 13%
+ * each; ~9000 draws a frame), done inline. These are rsx_process_method's
+ * pre-dispatch handlers with no rsx_state back end set (the draw engine path):
+ * the back-end flush, the back-end draw and the immediate-mode replay are all
+ * guarded by that back end and do nothing. Left out as well: the draw's vertex
+ * counters (frame_vert_account, printed only with FRAME_DRAWS), the milestone
+ * hit (only with PS3_MILESTONE_OUT) and FP_DUMP: with any of those set this
+ * is off. The first 8 DRAW_INDEX_ARRAY words still go to rsx_process_method,
+ * which prints them. DRAW_WORD_LEAN=0 = every one through rsx_process_method,
+ * DRAW_WORD_LEAN_PHASE=0|1 only in A/B phases of that parity,
+ * DRAW_WORD_LEAN_VERIFY=1 runs both and compares the fields they write. */
+static int s_dw_on = -1, s_dw_phase = -1, s_dw_verify = 0;
+static u32 s_dw_dia_left = 8;
+static unsigned long long s_dw_checked, s_dw_bad;
+extern volatile int g_rsx_backend_set;
+extern volatile unsigned g_rsx_frame_draws;
+
+static inline int gcm_draw_word_do(rsx_state* st, u32 m, u32 d)
+{
+    switch (m) {
+    case NV4097_SET_INDEX_ARRAY_ADDRESS: st->index_array_offset = d; return 1;
+    case NV4097_SET_INDEX_ARRAY_DMA:     st->index_array_dma = d; return 1;
+    case NV4097_SET_BEGIN_END:
+        if (d != 0) {
+            st->primitive_type = d;
+            st->in_begin_end = 1;
+            st->begin_epoch++;
+            g_rsx_frame_draws++;
+            st->imm_count = 0;
+        } else {
+            st->in_begin_end = 0;
+            st->imm_count = 0;
+        }
+        return 1;
+    case NV4097_DRAW_INDEX_ARRAY:
+        if (s_dw_dia_left) { s_dw_dia_left--; return 0; }
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void gcm_draw_word_init(void)
+{
+    const char* e = getenv("DRAW_WORD_LEAN");
+    s_dw_on = !(e && *e == '0') && !getenv("FRAME_DRAWS") && !getenv("PS3_MILESTONE_OUT") &&
+              !getenv("FP_DUMP");
+    e = getenv("DRAW_WORD_LEAN_PHASE");
+    s_dw_phase = (e && (*e == '0' || *e == '1')) ? *e - '0' : -1;
+    e = getenv("DRAW_WORD_LEAN_VERIFY");
+    s_dw_verify = (e && *e == '1') ? 1 : 0;
+    fprintf(stderr, "[GCM] draw words inline %s%s%s (DRAW_WORD_LEAN=0 off)%c", s_dw_on ? "on" : "off",
+            s_dw_phase < 0 ? "" : (s_dw_phase ? ", odd A/B phases" : ", even A/B phases"),
+            s_dw_verify ? ", DRAW_WORD_LEAN_VERIFY" : "", 10);
+}
+
+/* 1 = done here; 0 = rsx_process_method must do it. */
+static inline int gcm_draw_word(rsx_state* st, u32 m, u32 d)
+{
+    if (m - NV4097_SET_BEGIN_END > NV4097_DRAW_INDEX_ARRAY - NV4097_SET_BEGIN_END) return 0;
+    if (__builtin_expect(s_dw_on < 0, 0)) gcm_draw_word_init();
+    extern volatile int g_ab_phase;
+    if (!s_dw_on || g_rsx_backend_set || (s_dw_phase >= 0 && (g_ab_phase & 1) != s_dw_phase)) return 0;
+    if (!s_dw_verify) return gcm_draw_word_do(st, m, d);
+    /* Verify: the inline result on the real state, kept aside; then the old
+     * path from the same start, compared. The old path's result stays. */
+    struct dw_f { u32 off, dma, prim, epoch, immc; int ibe; unsigned draws; };
+#define DW_GET(f) do { (f).off = st->index_array_offset; (f).dma = st->index_array_dma; \
+        (f).prim = st->primitive_type; (f).epoch = st->begin_epoch; (f).immc = st->imm_count; \
+        (f).ibe = st->in_begin_end; (f).draws = g_rsx_frame_draws; } while (0)
+#define DW_SET(f) do { st->index_array_offset = (f).off; st->index_array_dma = (f).dma; \
+        st->primitive_type = (f).prim; st->begin_epoch = (f).epoch; st->imm_count = (f).immc; \
+        st->in_begin_end = (f).ibe; g_rsx_frame_draws = (f).draws; } while (0)
+    struct dw_f f0, f1, f2;
+    DW_GET(f0);
+    if (!gcm_draw_word_do(st, m, d)) return 0;
+    DW_GET(f1);
+    DW_SET(f0);
+    rsx_process_method(st, m, d);
+    DW_GET(f2);
+#undef DW_GET
+#undef DW_SET
+    s_dw_checked++;
+    if (memcmp(&f1, &f2, sizeof f1) != 0) {
+        if (s_dw_bad++ < 8)
+            fprintf(stderr, "[GCM] DRAW_WORD_LEAN_VERIFY: method 0x%04X data 0x%08X differs%c", m, d, 10);
+    }
+    if ((s_dw_checked & 0xFFFFFull) == 0)
+        fprintf(stderr, "[GCM] DRAW_WORD_LEAN_VERIFY: %llu checked, %llu differ%c", s_dw_checked, s_dw_bad, 10);
+    return 1;
+}
 #endif
 
 /* The walker's own RSX state (file scope so a save state can carry it). */
@@ -2532,7 +2626,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           const u32 d = gcm_read_be32_direct(args + 4u * i);
                           if (dsp) rsx_dispatch_word(dsp, m, d);
                           else rsx_draw_engine_method(m, d);
-                          if (lean && gcm_state_word(&s_state, m, d)) continue;
+                          if (lean && (gcm_state_word(&s_state, m, d) || gcm_draw_word(&s_state, m, d))) continue;
                           rsx_process_method(&s_state, m, d);
                           if (m == 0x50) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);
                           else if (m == 0x1800) {

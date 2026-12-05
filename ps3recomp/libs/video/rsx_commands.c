@@ -37,9 +37,17 @@ static rsx_backend* s_backend = NULL;
  * register after each drain so those waits (cellGcmFinish / wait-label) unblock. */
 u32 g_rsx_last_reference = 0;
 
+#if defined(__APPLE__)
+/* DRAW_WORD_LEAN (cellGcmSys.c) does the draw words inline only while no
+ * rsx_state back end is set (the draw engine path). */
+volatile int g_rsx_backend_set = 0;
+#endif
 void rsx_set_backend(rsx_backend* backend)
 {
     s_backend = backend;
+#if defined(__APPLE__)
+    g_rsx_backend_set = backend != NULL;
+#endif
 }
 
 rsx_backend* rsx_get_backend(void)
