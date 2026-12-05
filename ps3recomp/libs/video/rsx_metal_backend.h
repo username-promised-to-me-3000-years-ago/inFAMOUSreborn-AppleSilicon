@@ -56,6 +56,9 @@ void rsx_metal_backend_wait_idle(void);
 void rsx_metal_backend_bg_trim(void);
 void rsx_metal_backend_bg_restore(void);
 
+/* Bytes the Metal device holds now (MTLDevice currentAllocatedSize; any thread). */
+unsigned long long rsx_metal_backend_allocated_bytes(void);
+
 /* --- test hooks ---------------------------------------------------------- */
 
 /* The clear colour most recently set via NV4097_SET_COLOR_CLEAR_VALUE, in the

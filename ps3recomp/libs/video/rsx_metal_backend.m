@@ -6172,6 +6172,14 @@ static int s_bg_trimmed;
 static void* s_bg_arena_ptr;
 static void* s_bg_ring_ptr[ENG_STAGE_RING];
 
+/* Bytes the Metal device holds now (any thread; 0 before the backend starts). For the
+ * iOS memory detail log (IOS_MEM_DETAIL). */
+unsigned long long rsx_metal_backend_allocated_bytes(void)
+{
+    id<MTLDevice> dev = s_dev;
+    return dev ? (unsigned long long)[dev currentAllocatedSize] : 0ull;
+}
+
 void rsx_metal_backend_bg_trim(void)
 {
     if (!s_queue || s_bg_trimmed) return;

@@ -34,6 +34,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <malloc/malloc.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <os/proc.h>
@@ -226,16 +227,66 @@ static void load_launch_env(void)
     fprintf(stderr, "[ios] launch.env: %d variables (existing values kept)\n", n);
 }
 
+/* IOS_MEM_DETAIL=1 (test, default off): each [ios-mem] tick also logs where the footprint is:
+ * Metal (device currentAllocatedSize), malloc in use (all zones), guest memory resident
+ * (mincore over the 4 GB guest range), the graphics ledger, and internal / compressed pages.
+ * To find what grows in a long play. */
+extern "C" uint8_t* vm_base;
+extern "C" uint32_t ppu_vm_size;
+extern "C" unsigned long long rsx_metal_backend_allocated_bytes(void);
+
+static unsigned long long guest_resident_bytes(void)
+{
+    if (!vm_base) return 0;
+    const uint64_t span = ppu_vm_size ? (uint64_t)ppu_vm_size : (1ull << 32);
+    const uint64_t pg = (uint64_t)getpagesize();
+    const uint64_t chunk = 256ull << 20;
+    static unsigned char* vec;
+    if (!vec) vec = (unsigned char*)malloc((size_t)(chunk / pg));
+    if (!vec) return 0;
+    unsigned long long res = 0;
+    for (uint64_t off = 0; off < span; off += chunk) {
+        const uint64_t len = (span - off < chunk) ? span - off : chunk;
+        if (mincore(vm_base + off, (size_t)len, (char*)vec) != 0) continue;
+        const uint64_t n = len / pg;
+        for (uint64_t i = 0; i < n; i++)
+            if (vec[i] & MINCORE_INCORE) res += pg;
+    }
+    return res;
+}
+
+static void log_memory_detail(void)
+{
+    task_vm_info_data_t vi = {};
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) != KERN_SUCCESS) return;
+    malloc_statistics_t ms = {};
+    malloc_zone_statistics(NULL, &ms);
+    fprintf(stderr, "[ios-mem] detail: footprint %llu MB = metal %llu, malloc %llu, guest resident %llu; "
+            "graphics ledger %lld, internal %llu, compressed %llu, purgeable volatile %lld MB\n",
+            (unsigned long long)(vi.phys_footprint >> 20),
+            rsx_metal_backend_allocated_bytes() >> 20,
+            (unsigned long long)(ms.size_in_use >> 20),
+            guest_resident_bytes() >> 20,
+            (long long)(vi.ledger_tag_graphics_footprint >> 20),
+            (unsigned long long)(vi.internal >> 20),
+            (unsigned long long)(vi.compressed >> 20),
+            (long long)(vi.ledger_purgeable_volatile >> 20));
+}
+
 static void* memory_logger(void*)
 {
     pthread_setname_np("ios-mem");
     const char* e = getenv("IOS_MEM_LOG_SECS");
     int secs = (e && *e) ? atoi(e) : 5;
     if (secs < 1) secs = 1;
+    const char* d = getenv("IOS_MEM_DETAIL");
+    const bool detail = d && *d == '1';
     for (;;) {
         /* thermal: 0 nominal, 1 fair, 2 serious, 3 critical (the OS slows the CPU from 2 up) */
         fprintf(stderr, "[ios-mem] available %zu MB, thermal %ld, low power mode %d\n", os_proc_available_memory() >> 20,
                 (long)NSProcessInfo.processInfo.thermalState, (int)NSProcessInfo.processInfo.lowPowerModeEnabled);
+        if (detail) log_memory_detail();
         sleep((unsigned)secs);
     }
     return NULL;
