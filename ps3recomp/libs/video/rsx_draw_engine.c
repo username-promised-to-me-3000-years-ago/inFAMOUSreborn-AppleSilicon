@@ -339,6 +339,31 @@ void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
     rs->bs_fail      = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_FAIL);
     rs->bs_zfail     = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_ZFAIL);
     rs->bs_zpass     = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_ZPASS);
+#if defined(__APPLE__)
+    /* MRT_MASKS (default 1; 0 = every MRT target takes target A's colour mask
+     * and blend, the old path). The D3D12 backend's v90/v91 (rsx_mrt_key):
+     * inFamous' G-buffer decals write the albedo and mask the normal target's
+     * ALPHA (material data) off with SET_COLOR_MASK_MRT, or blend only the
+     * normal target (RT0 blend off, SET_BLEND_ENABLE_MRT on). With target A's
+     * state on every target a decal wrote its own alpha into the normals: a
+     * bright grey ring around the tutorial platform after lighting. The raw
+     * registers, as the hardware and RPCS3 read them (D3D12 mirrors target A
+     * until the game first writes them; inFamous writes both at start). */
+    {
+        static int on = -1;
+        if (__builtin_expect(on < 0, 0)) {
+            const char* e = getenv("MRT_MASKS");
+            on = (e && *e == '0') ? 0 : 1;
+            fprintf(stderr, "[rsx engine] MRT colour masks / blend enables %s (MRT_MASKS)\n",
+                    on ? "ON" : "off");
+        }
+        if (on && sf.color_target >= CELL_GCM_SURFACE_TARGET_MRT1) {
+            rs->mrt_on = 1;
+            rs->color_mask_mrt   = rsx_dsp_reg(rsx, 0x0370u) & 0xFFF0u;
+            rs->blend_enable_mrt = rsx_dsp_reg(rsx, 0x036Cu) & 0xEu;
+        }
+    }
+#endif
 }
 
 /* The pipeline-identity fields of a render state as words, each named so
@@ -346,7 +371,11 @@ void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
  * REFERENCE is deliberately absent: it lives in the fragment constant block,
  * so a title animating a fade must not compile a new pipeline per frame.
  * Enable and compare mode still select a variant. */
+#if defined(__APPLE__)
+#define ENG_RS_WORDS 32u   /* + the MRT_MASKS words (all 0 when it is off) */
+#else
 #define ENG_RS_WORDS 29u
+#endif
 static void eng_rs_words(const rsx_be_render_state* rs, u32* w)
 {
     w[0] = rs->alpha_test_enable;
@@ -378,6 +407,11 @@ static void eng_rs_words(const rsx_be_render_state* rs, u32* w)
     w[26] = rs->bs_fail;
     w[27] = rs->bs_zfail;
     w[28] = rs->bs_zpass;
+#if defined(__APPLE__)
+    w[29] = rs->mrt_on;
+    w[30] = rs->color_mask_mrt;
+    w[31] = rs->blend_enable_mrt;
+#endif
 }
 
 /* One XXH3 over the words: the byte-at-a-time FNV over the same fields was
@@ -5323,7 +5357,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
         /* Apple port (test): blend factors, equation and blend colour of a
          * blended draw; PS3RECOMP_ENGINE_TRACE_ALLC=1 adds every inline
          * fragment constant (all four lanes) of programs above 8 constants. */
-        if (rs.blend_enable && o < (int)sizeof tx - 64)
+        if (rs.mrt_on && o < (int)sizeof tx - 32)
+            o += snprintf(tx + o, sizeof tx - o, " mrt=%04X/%X", rs.color_mask_mrt, rs.blend_enable_mrt);
+        if ((rs.blend_enable || (rs.mrt_on && rs.blend_enable_mrt)) && o < (int)sizeof tx - 64)
             o += snprintf(tx + o, sizeof tx - o, " bf=%X/%X,%X/%X eq=%X/%X bc=%08X",
                           rs.sf_rgb, rs.df_rgb, rs.sf_a, rs.df_a, rs.eq_rgb, rs.eq_a,
                           rsx_dsp_reg(&g.rsx, 0x031Cu));
@@ -5445,8 +5481,16 @@ static void sink_end(void* user, const rsx_dispatch* r)
     if (!pipeline_is_fixed) g.guest_draws++;
 
     /* COLOR_MASK keeps one byte per channel (A R G B, high to low). */
+#if defined(__APPLE__)
+    /* MRT_MASKS: targets B, C, D by their own SET_COLOR_MASK_MRT nibble. */
+    for (u32 i = 0; i < n_targets; i++)
+        if ((i && rs.mrt_on) ? ((rs.color_mask_mrt >> (4u * i)) & 0xFu) != 0
+                             : (rs.color_mask & 0x01010101u) != 0)
+            g.surfaces[targets[i]].cwritten = 1;
+#else
     if (rs.color_mask & 0x01010101u)
         for (u32 i = 0; i < n_targets; i++) g.surfaces[targets[i]].cwritten = 1;
+#endif
 #if defined(__APPLE__)
     if (zslot != ENG_INVALID && eng_rscale_zfix() &&
         ((rs.depth_test && rs.depth_write) || (rs.stencil_enable && (rs.s_write_mask & 0xFFu))))

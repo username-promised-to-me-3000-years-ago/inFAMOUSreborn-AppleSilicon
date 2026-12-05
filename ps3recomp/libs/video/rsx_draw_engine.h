@@ -83,6 +83,12 @@ typedef struct rsx_be_render_state {
     u32 stencil_enable, stencil_two_sided;
     u32 s_func, s_func_mask, s_write_mask, s_fail, s_zfail, s_zpass;
     u32 bs_func, bs_fail, bs_zfail, bs_zpass;
+    /* MRT targets B, C and D (Apple port, MRT_MASKS; the D3D12 backend's v90/
+     * v91): SET_COLOR_MASK_MRT (0x0370, nibble per target, a=bit0 r g b) and
+     * SET_BLEND_ENABLE_MRT (0x036C, bit n = target n) as the guest wrote them.
+     * mrt_on = 0 (switch off, or no MRT set bound): every target takes target
+     * A's mask and blend, the old behaviour. Always 0 off Apple. */
+    u32 mrt_on, color_mask_mrt, blend_enable_mrt;
 } rsx_be_render_state;
 
 /* submit_and_wait reasons, for a backend that wants to log or count them. */

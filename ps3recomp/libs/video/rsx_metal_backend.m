@@ -4126,11 +4126,30 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
      * is rt_count, the set the engine resolved, and the fragment function's
      * own output count is whatever its program exports; Metal accepts either
      * side being the larger one, so the two do not have to agree. */
+    /* MRT_MASKS (rs->mrt_on, rsx_draw_engine_decode_render_state): targets
+     * B, C and D take their own SET_COLOR_MASK_MRT nibble (a=bit0 r g b) and
+     * SET_BLEND_ENABLE_MRT bit, with target A's blend factors, as the D3D12
+     * backend's v90/v91 does. */
+    MTLColorWriteMask any_wm = MTLColorWriteMaskNone;
+    int any_blend = 0;
     for (u32 r = 0; r < rt_count; r++) {
         MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[r];
         ca.pixelFormat = eng_pixel_format(rt_fmt);
-        ca.writeMask   = wm;
-        if (rs->blend_enable) {
+        MTLColorWriteMask m = wm;
+        int bl = rs->blend_enable ? 1 : 0;
+        if (r > 0 && rs->mrt_on) {
+            const u32 n = (rs->color_mask_mrt >> (4u * r)) & 0xFu;
+            m = MTLColorWriteMaskNone;
+            if (n & 1u) m |= MTLColorWriteMaskAlpha;
+            if (n & 2u) m |= MTLColorWriteMaskRed;
+            if (n & 4u) m |= MTLColorWriteMaskGreen;
+            if (n & 8u) m |= MTLColorWriteMaskBlue;
+            bl = (int)((rs->blend_enable_mrt >> r) & 1u);
+        }
+        ca.writeMask = m;
+        any_wm |= m;
+        any_blend |= bl;
+        if (bl) {
             ca.blendingEnabled             = YES;
             ca.sourceRGBBlendFactor        = blend_factor_to_metal(rs->sf_rgb);
             ca.destinationRGBBlendFactor   = blend_factor_to_metal(rs->df_rgb);
@@ -4190,8 +4209,8 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     /* Depth writes need the depth test here (dd above); stencil writes need
      * the stencil test. */
     s_eng_pipe[slot].zuse   = (rs->depth_test || rs->stencil_enable) ? 1 : 0;
-    s_eng_pipe[slot].cwrite = (wm != MTLColorWriteMaskNone) ? 1 : 0;
-    s_eng_pipe[slot].blend  = rs->blend_enable ? 1 : 0;
+    s_eng_pipe[slot].cwrite = (any_wm != MTLColorWriteMaskNone) ? 1 : 0;
+    s_eng_pipe[slot].blend  = any_blend ? 1 : 0;
     s_eng_pipe[slot].zwrite = (rs->depth_test && rs->depth_write) ? 1 : 0;
     s_eng_pipe[slot].fph    = fnv1a64(ps_hlsl, (u32)strlen(ps_hlsl), 1469598103934665603ull);
     s_eng_pipe[slot].vstride = vertex_stride;
