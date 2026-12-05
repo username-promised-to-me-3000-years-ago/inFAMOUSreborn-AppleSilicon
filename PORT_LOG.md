@@ -262,7 +262,14 @@ Four helpers worked in parallel (user's OK to use more usage). Notes in
   - 86dd9d6 `PORT_SPU_FT_SLOT`: raw SPU rc twin built from a copy (`tools/spu_ft_slot.cmake`)
     that reads `g_spu_fast_tail` from the SPU hot block. Raw SPU thread `_tlv_get_addr`
     13.6 % -> 0. Generated files and patches untouched.
-  - iPad: ABBA of an ON build against the OFF build (`tools/ios_ab_apps.sh`, below).
+  - iPad ABBA, both ON vs both OFF (`tools/ios_ab_apps.sh`, gameplay 150–250 s): off 47.1, on 47.7,
+    on 48.4, off 47.2 flips/s: **+0.9 fps (+1.9 %)**, both pairs up. No stall, frames right. Kept.
+    Runs `runs/20261205-0224*-ipad-slotoff`, `-0231*/-0237*-ipad-sloton`, `-0244*-ipad-slotoff`.
+    Installed on the iPad and the iPhone (not launched).
+- **`spu_merge.py --hopk` (d84d17c, opt-in test, codegen helper, `notes/codegen.md`):** skips hop
+  write-backs the target overwrites first (12 % of them). Exact (poison run), but no Mac gain
+  (about -2 ± 1 flips/s, noise). Default output unchanged. Profile: in region-merged job code
+  ~40 % of time is register moves (write-backs 17 %, stack spills 23 %), real work 18 %.
 - **Golden scenes round 2, final (`notes/golden2.md`):** all 10 match RPCS3 by eye; RMSE
   after the MRT fix: title 0.036, wake 0.059, first gameplay 0.050, tutorial 0.056, pause
   0.130/0.132 (extra port menu rows). Left: legal line (title id), car paint (random per car),
