@@ -25,8 +25,9 @@ the region is the old transfer, unchanged. Every other piece is exactly its spu_
 --hopk (Apple test, own output file via PORT_SPU_MERGE_ARGS): spu_hopk.py moves write-backs that are dead on the
 local hop path (the target assigns the register first) behind the hop gate; run-time switch SPU_RM_HOPK
 (spu_rm_hopk.h; =0 old stores, SPU_RM_HOPK_PHASE=0|1, SPU_RM_HOPK_VERIFY=1 poison).
---hotl (Apple test): the SPU hot block pointer kept in a local per function for the lifted call returns
-(spu_rm_hotl.h; run-time SPU_RM_HOTL=0 old lookup, SPU_RM_HOTL_PHASE=0|1).
+Hot block local (default since 12-05): the SPU hot block pointer kept in a local per function for the lifted
+call returns (spu_rm_hotl.h; run-time SPU_RM_HOTL=0 old lookup, SPU_RM_HOTL_PHASE=0..5; iPad in-run A/B with
+SPU_HOP_STEPS +1.6 %). --no-hotl: the old per-call lookup in the generated code. --hotl is still accepted.
 --hdl (Apple test): lifted call brackets store host_depth from the value read at function entry, not ++/--
 (spu_rm_hdl.h; run-time SPU_RM_HDL=0 old, SPU_RM_HDL_PHASE=0..5, SPU_RM_HDL_VERIFY=1 checks every call).
 Same pipeline as the rc twin: spu_regcache.py (patched to accept the new labels / gotos and to treat
@@ -34,7 +35,7 @@ SPU_XFER as a function exit), spu_ibfast.py, spu_v200.py.
 
 Output: spu_recomp_rm.c beside spu_recomp.c, symbols <P>_rm_spu_*, pairs handed to the runtime with
 spu_rm_add_pairs (spu_channels.c; SPU_MERGE=0 serves the rc twin instead, SPU_MERGE_PHASE=0|1 for A/B).
-Usage: spu_merge.py <module dir> [--cap LINES] [--max N] [--no-chains] [--no-flush] [--no-cold] [--hopk] [--hotl] [--hdl] [--stats] [--heads]
+Usage: spu_merge.py <module dir> [--cap LINES] [--max N] [--no-chains] [--no-flush] [--no-cold] [--hopk] [--no-hotl] [--hdl] [--stats] [--heads]
 Chains (default since 12-05): single-entry regions, so straight-line chains of pieces merge too (more code;
 iPad in-run A/B +1.1 % and +1.4 % over loop regions only). --no-chains: loop regions only (the first form).
 --chains is still accepted (no effect).
@@ -172,7 +173,7 @@ def plan(lines, funcs, P, cap, maxn, is_pure, chains=False):
     return bodies, xs, heads, comps, succ
 
 HOPK = False           # --hopk: spu_hopk.py post-pass
-HOTL = False           # --hotl: spu_hopk.process_hotl (hot block pointer local)
+HOTL = True            # default; --no-hotl off: spu_hopk.process_hotl (hot block pointer local)
 HDL = False            # --hdl: spu_hopk.process_hdl (host_depth from the function-entry value)
 FLUSH_HOPS = True      # --no-flush: no write-back at a hop
 COLD_FB = True         # --no-cold: a failed hop runs SPU_XFER (its test again) instead of the trampoline
@@ -286,7 +287,7 @@ def main():
     outname = a[a.index('--out') + 1] if '--out' in a else 'spu_recomp_rm.c'
     global FLUSH_HOPS, COLD_FB, HOPK, HOTL, HDL
     HOPK = '--hopk' in a
-    HOTL = '--hotl' in a
+    HOTL = '--no-hotl' not in a        # default on since 12-05; --hotl accepted, no effect
     HDL = '--hdl' in a
     FLUSH_HOPS = '--no-flush' not in a
     COLD_FB = '--no-cold' not in a
