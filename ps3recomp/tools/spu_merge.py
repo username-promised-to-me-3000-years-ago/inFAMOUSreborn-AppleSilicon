@@ -33,14 +33,16 @@ SPU_HOP_STEPS +1.6 %). --no-hotl: the old per-call lookup in the generated code.
 --dwb (Apple test): write-backs of registers dead at the hop / exit / call target left out (spu_dwb.py: guest
 register liveness over the plain lifted code + the module's switch tables); the old body stays beside the new one
 (spu_rm_dwb.h; run-time SPU_RM_DWB=0 old, SPU_RM_DWB_PHASE=0..5, SPU_RM_DWB_VERIFY=1 poison + entry check).
-Not with --hopk. --dwb-lean (Apple test): the same drops with no old body beside it (no entry dispatch, no
-SPU_RM_DWB / _PHASE / _VERIFY: compile-time only; verify with a --dwb build). A/B build vs build.
+Not with --hopk. Lean drops (default since 12-05, iPad build vs build +2.9 %, two ABBA runs): the same drops
+with no old body beside it (no entry dispatch, no SPU_RM_DWB / _PHASE / _VERIFY: compile-time only; verify with a
+--dwb build). --no-dwb: no drops (the old output). --dwb-lean is still accepted (no effect). The old test forms
+--hopk, --no-flush and --no-cold leave the drops out unless --dwb is given, so their output stays as it was.
 Same pipeline as the rc twin: spu_regcache.py (patched to accept the new labels / gotos and to treat
 SPU_XFER as a function exit), spu_ibfast.py, spu_v200.py.
 
 Output: spu_recomp_rm.c beside spu_recomp.c, symbols <P>_rm_spu_*, pairs handed to the runtime with
 spu_rm_add_pairs (spu_channels.c; SPU_MERGE=0 serves the rc twin instead, SPU_MERGE_PHASE=0|1 for A/B).
-Usage: spu_merge.py <module dir> [--cap LINES] [--max N] [--no-chains] [--no-flush] [--no-cold] [--hopk] [--no-hotl] [--hdl] [--dwb] [--dwb-lean] [--stats] [--heads]
+Usage: spu_merge.py <module dir> [--cap LINES] [--max N] [--no-chains] [--no-flush] [--no-cold] [--hopk] [--no-hotl] [--hdl] [--dwb] [--no-dwb] [--stats] [--heads]
 Chains (default since 12-05): single-entry regions, so straight-line chains of pieces merge too (more code;
 iPad in-run A/B +1.1 % and +1.4 % over loop regions only). --no-chains: loop regions only (the first form).
 --chains is still accepted (no effect).
@@ -180,8 +182,8 @@ def plan(lines, funcs, P, cap, maxn, is_pure, chains=False):
 HOPK = False           # --hopk: spu_hopk.py post-pass
 HOTL = True            # default; --no-hotl off: spu_hopk.process_hotl (hot block pointer local)
 HDL = False            # --hdl: spu_hopk.process_hdl (host_depth from the function-entry value)
-DWB = False            # --dwb: spu_dwb.process (dead write-backs at hop / exit / call left out)
-DWB_LEAN = False       # --dwb-lean: the same, the new body only (no old body, no switch)
+DWB = True             # default (lean); --no-dwb off: spu_dwb.process (dead write-backs at hop / exit / call left out)
+DWB_LEAN = True        # default; --dwb: the switchable test form (old body beside the new one)
 FLUSH_HOPS = True      # --no-flush: no write-back at a hop
 COLD_FB = True         # --no-cold: a failed hop runs SPU_XFER (its test again) instead of the trampoline
 
@@ -301,8 +303,10 @@ def main():
     HOPK = '--hopk' in a
     HOTL = '--no-hotl' not in a        # default on since 12-05; --hotl accepted, no effect
     HDL = '--hdl' in a
-    DWB_LEAN = '--dwb-lean' in a
-    DWB = '--dwb' in a or DWB_LEAN
+    # lean drops are the default since 12-05; --dwb = the switchable test form; --dwb-lean accepted, no effect.
+    # The old test forms (--hopk, --no-flush, --no-cold) keep their old output unless --dwb is given.
+    DWB_LEAN = '--dwb' not in a
+    DWB = '--dwb' in a or not ('--no-dwb' in a or '--hopk' in a or '--no-flush' in a or '--no-cold' in a)
     FLUSH_HOPS = '--no-flush' not in a
     COLD_FB = '--no-cold' not in a
     skip = {a.index('--out') + 1} if '--out' in a else set()
