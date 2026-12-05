@@ -2929,9 +2929,127 @@ static u32 eng_pool_new(MTLTextureDescriptor* td)
     return h;
 }
 
+/* GTEX_POOL (Apple): guest textures from a pool of their own. The engine
+ * makes a new texture for every guest texture whose bytes change (and for
+ * every new one), uploads every face and level of it whole, then releases
+ * the old one: AGX texture init + dealloc ~1.3% of the RSX thread. A dropped
+ * guest texture is handed out again for the same format, size, levels,
+ * faces and swizzle once its slot is free and the last commit that read it
+ * has finished on the GPU, as eng_pool_new does; the uploads then overwrite
+ * all of it before anything reads it. Kept apart from the resolve pool so
+ * neither evicts the other. GTEX_POOL=0 old (a new texture each time),
+ * GTEX_POOL_PHASE=0|1, GTEX_POOL_VERIFY=1 checks at the first bind of each
+ * pooled texture that every face and level was uploaded whole.
+ * PS3RECOMP_METAL_TEX_POOL=2 logs its hits too. */
+#define ENG_GTP_MAX    48
+#define ENG_GTP_BYTES  (32u << 20)
+#define ENG_GTP_FRAMES 120u
+typedef struct { u32 fmt, w, h, mt, swz, bc; } eng_gtex_key;
+static EngSw s_sw_gtex = { "GTEX_POOL", -2, -1 };
+static id<MTLTexture> s_gtp_tex[ENG_GTP_MAX];
+static eng_gtex_key s_gtp_key[ENG_GTP_MAX];
+static u32 s_gtp_bytes_at[ENG_GTP_MAX], s_gtp_frame_at[ENG_GTP_MAX], s_gtp_use_at[ENG_GTP_MAX];
+static u32 s_gtp_n, s_gtp_bytes, s_gtp_hit, s_gtp_miss, s_gtp_busy;
+static u8 s_eng_obj_gpool[ENG_MAX_OBJECTS];             /* a guest texture that may be pooled */
+static eng_gtex_key s_eng_obj_gkey[ENG_MAX_OBJECTS];
+static u16 s_eng_obj_gneed[ENG_MAX_OBJECTS];            /* verify: subresources not yet uploaded whole */
+static u8 s_eng_obj_gchk[ENG_MAX_OBJECTS];              /* verify: from the pool, not yet bound */
+static int s_gtv = -1;
+static u32 s_gtv_pending;
+static u64 s_gtv_n, s_gtv_bad;
+
+static int eng_gtv_on(void)
+{
+    if (__builtin_expect(s_gtv < 0, 0)) {
+        const char* e = getenv("GTEX_POOL_VERIFY");
+        s_gtv = (e && *e) ? *e != '0' : 0;
+    }
+    return s_gtv;
+}
+
+static u32 eng_gtex_bytes(const eng_gtex_key* k)
+{
+    u64 b;
+    const MTLPixelFormat f = (MTLPixelFormat)k->fmt;
+    if (f == MTLPixelFormatBC1_RGBA || f == MTLPixelFormatBC2_RGBA || f == MTLPixelFormatBC3_RGBA)
+        b = (u64)((k->w + 3u) / 4u) * ((k->h + 3u) / 4u) * (f == MTLPixelFormatBC1_RGBA ? 8u : 16u);
+    else
+        b = (u64)k->w * k->h * eng_format_bytes(f);
+    if ((k->mt & 0xFFu) > 1u) b += b / 3u;
+    b *= (k->mt >> 8) ? (k->mt >> 8) : 1u;
+    return b > 0xFFFFFFFFull ? 0u : (u32)b;
+}
+
+static void eng_gtp_drop_at(u32 k)
+{
+    s_gtp_bytes -= s_gtp_bytes_at[k];
+    s_gtp_n--;
+    s_gtp_tex[k] = s_gtp_tex[s_gtp_n];
+    s_gtp_key[k] = s_gtp_key[s_gtp_n];
+    s_gtp_bytes_at[k] = s_gtp_bytes_at[s_gtp_n];
+    s_gtp_frame_at[k] = s_gtp_frame_at[s_gtp_n];
+    s_gtp_use_at[k] = s_gtp_use_at[s_gtp_n];
+    s_gtp_tex[s_gtp_n] = nil;
+}
+
+/* A guest texture's slot is free: keep the texture for eng_gtp_take. */
+static void eng_gtp_put(u32 i)
+{
+    if (!eng_pool_on() || !eng_sw(&s_sw_gtex, 1)) return;
+    const eng_gtex_key key = s_eng_obj_gkey[i];
+    const u32 bytes = eng_gtex_bytes(&key);
+    if (!bytes || bytes > ENG_GTP_BYTES / 4) return;
+    while (s_gtp_n && (s_gtp_n >= ENG_GTP_MAX || s_gtp_bytes + bytes > ENG_GTP_BYTES)) {
+        u32 old = 0;
+        for (u32 k = 1; k < s_gtp_n; k++)
+            if (s_pool_frame - s_gtp_frame_at[k] > s_pool_frame - s_gtp_frame_at[old]) old = k;
+        eng_gtp_drop_at(old);
+    }
+    s_gtp_tex[s_gtp_n] = s_eng_obj[i];
+    s_gtp_key[s_gtp_n] = key;
+    s_gtp_bytes_at[s_gtp_n] = bytes;
+    s_gtp_frame_at[s_gtp_n] = s_pool_frame;
+    s_gtp_use_at[s_gtp_n] = s_eng_obj_use[i];
+    s_gtp_n++;
+    s_gtp_bytes += bytes;
+}
+
+/* A pooled guest texture for this key whose last reader has finished, or nil. */
+static id<MTLTexture> eng_gtp_take(const eng_gtex_key* key)
+{
+    const u32 done = atomic_load_explicit(&s_eng_done_serial, memory_order_acquire);
+    int busy = 0;
+    for (u32 k = 0; k < s_gtp_n; k++)
+        if (!memcmp(&s_gtp_key[k], key, sizeof *key)) {
+            if (s_gtp_use_at[k] > done) { busy = 1; continue; }
+            id<MTLTexture> t = s_gtp_tex[k];
+            eng_gtp_drop_at(k);
+            s_gtp_hit++;
+            return t;
+        }
+    s_gtp_miss++; s_gtp_busy += busy;
+    return nil;
+}
+
+/* GTEX_POOL_VERIFY: the first bind of a texture taken from the pool. */
+static void eng_gtv_bind(u32 handle)
+{
+    if (!handle || handle > s_eng_obj_count || !s_eng_obj_gchk[handle - 1]) return;
+    s_eng_obj_gchk[handle - 1] = 0;
+    s_gtv_pending--;
+    ++s_gtv_n;
+    if (s_eng_obj_gneed[handle - 1]) ++s_gtv_bad;
+    if (s_gtv_n >= 1024u && (s_gtv_n & (s_gtv_n - 1u)) == 0)
+        fprintf(stderr, "[rsx metal] GTEX_POOL_VERIFY: %llu checked, %llu differ\n",
+                (unsigned long long)s_gtv_n, (unsigned long long)s_gtv_bad);
+}
+
 /* A slot is free: keep its texture for eng_pool_new if it came from there. */
 static void eng_obj_drop_tex(u32 i)
 {
+    if (s_eng_obj_gpool[i] && s_eng_obj[i]) eng_gtp_put(i);
+    s_eng_obj_gpool[i] = 0;
+    if (s_eng_obj_gchk[i]) { s_eng_obj_gchk[i] = 0; s_gtv_pending--; }
     if (s_eng_obj_pool[i] && s_eng_obj[i] && eng_pool_on()) {
         const eng_pool_key key = s_eng_obj_pkey[i];
         const u32 bytes = key.w * key.h * eng_format_bytes((MTLPixelFormat)key.fmt);
@@ -2983,11 +3101,19 @@ static void eng_pool_tick(void)
         if (s_pool_frame - s_pool_frame_at[k] > ENG_POOL_FRAMES) eng_pool_drop_at(k);
         else k++;
     }
+    for (u32 k = 0; k < s_gtp_n;) {
+        if (s_pool_frame - s_gtp_frame_at[k] > ENG_GTP_FRAMES) eng_gtp_drop_at(k);
+        else k++;
+    }
     if (s_pool_cfg == 2 && s_pool_frame % 600 == 0) {
         fprintf(stderr, "[rsx engine/metal] texture pool: %u hits, %u new (%u with a match"
                         " the GPU still reads) in 600 frames; holds %u (%u KB)\n",
                 s_pool_hit, s_pool_miss, s_pool_busy, s_pool_n, s_pool_bytes >> 10);
         s_pool_hit = s_pool_miss = s_pool_busy = 0;
+        fprintf(stderr, "[rsx engine/metal] guest texture pool: %u hits, %u new (%u with a match"
+                        " the GPU still reads) in 600 frames; holds %u (%u KB)\n",
+                s_gtp_hit, s_gtp_miss, s_gtp_busy, s_gtp_n, s_gtp_bytes >> 10);
+        s_gtp_hit = s_gtp_miss = s_gtp_busy = 0;
     }
 }
 
@@ -3212,6 +3338,10 @@ static void eng_shutdown(void* user)
     }
     memset(s_eng_obj_pool, 0, sizeof s_eng_obj_pool);
     while (s_pool_n) eng_pool_drop_at(s_pool_n - 1u);
+    memset(s_eng_obj_gpool, 0, sizeof s_eng_obj_gpool);
+    memset(s_eng_obj_gchk, 0, sizeof s_eng_obj_gchk);
+    s_gtv_pending = 0;
+    while (s_gtp_n) eng_gtp_drop_at(s_gtp_n - 1u);
     for (u32 i = 0; i < s_eng_pipe_count; i++) {
         s_eng_pipe[i].pso = nil;
         s_eng_pipe[i].ds = nil;
@@ -3285,6 +3415,27 @@ static u32 eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     td.swizzle = MTLTextureSwizzleChannelsMake(
         swizzle_sel(sel[1]), swizzle_sel(sel[2]),
         swizzle_sel(sel[3]), swizzle_sel(sel[0]));
+    if (eng_pool_on() && eng_sw(&s_sw_gtex, 1)) {
+        eng_gtex_key key = { (u32)td.pixelFormat, w, h,
+                             (u32)td.mipmapLevelCount | (faces == 6 ? 6u : 1u) << 8, 0, (u32)bc };
+        const MTLTextureSwizzleChannels sw = td.swizzle;
+        key.swz = (u32)sw.red | (u32)sw.green << 8 | (u32)sw.blue << 16 | (u32)sw.alpha << 24;
+        id<MTLTexture> t = eng_gtp_take(&key);
+        const int pooled = t != nil;
+        if (!t) t = [s_dev newTextureWithDescriptor:td];
+        const u32 handle = eng_obj_add(t);
+        if (handle) {
+            s_eng_obj_bc[handle - 1] = (u8)bc;
+            s_eng_obj_gpool[handle - 1] = 1;
+            s_eng_obj_gkey[handle - 1] = key;
+            if (pooled && eng_gtv_on()) {
+                s_eng_obj_gneed[handle - 1] = (u16)(td.mipmapLevelCount * (faces == 6 ? 6u : 1u));
+                s_eng_obj_gchk[handle - 1] = 1;
+                s_gtv_pending++;
+            }
+        }
+        return handle;
+    }
     const u32 handle = eng_obj_add([s_dev newTextureWithDescriptor:td]);
     if (handle) s_eng_obj_bc[handle - 1] = (u8)bc;
     return handle;
@@ -3298,6 +3449,9 @@ static void eng_texture_upload(void* user, u32 handle, u32 face, u32 mip,
     id<MTLTexture> t = eng_obj(handle);
     if (!t || !src || !row_bytes) return;
     eng_obj_wait_idle(handle);
+    if (__builtin_expect(s_eng_obj_gchk[handle - 1], 0) && s_eng_obj_gneed[handle - 1] &&
+        w == MAX(1u, (u32)t.width >> mip) && h == MAX(1u, (u32)t.height >> mip))
+        s_eng_obj_gneed[handle - 1]--;
     if (s_eng_obj_bc[handle - 1]) {
         const u32 bpr = w * 4u;
         u8* rgba = (u8*)malloc((size_t)bpr * h);
@@ -4926,6 +5080,7 @@ static void eng_bind_textures(void* user, const u32* textures,
         nok |= ((mask >> u) & 1u) && sl < 0;
         diff |= (pu->tex[u] ^ t) | (u32)(pu->samp[u] ^ sl);
         used |= (u32)(t != 0 || sl >= 0) << u;
+        if (__builtin_expect(s_gtv_pending != 0, 0)) eng_gtv_bind(t);
         pu->tex[u]  = t;
         pu->samp[u] = sl;
     }
@@ -4951,6 +5106,7 @@ static void eng_bind_vertex_textures(void* user, const u32* textures,
         const u32 t = ((mask >> u) & 1u) ? textures[u] : 0;
         const int sl = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u]) : -1;
         diff |= (pu->vtex[u] ^ t) | (u32)(pu->vsamp[u] ^ sl);
+        if (__builtin_expect(s_gtv_pending != 0, 0)) eng_gtv_bind(t);
         pu->vtex[u]  = t;
         pu->vsamp[u] = sl;
     }
@@ -6794,6 +6950,12 @@ void rsx_metal_backend_bg_trim(void)
         }
         s_pool_n = 0;
         s_pool_bytes = 0;
+        for (u32 k = 0; k < s_gtp_n; k++) {
+            if (s_gtp_tex[k]) pool += (u64)s_gtp_tex[k].allocatedSize;
+            s_gtp_tex[k] = nil;
+        }
+        s_gtp_n = 0;
+        s_gtp_bytes = 0;
         for (u32 i = 0; i < ENG_STAGE_RING; i++) {
             s_bg_ring_ptr[i] = NULL;
             if (!s_eng_ring[i].buf) continue;
