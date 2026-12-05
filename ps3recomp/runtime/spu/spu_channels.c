@@ -48,6 +48,12 @@
 #include <time.h>
 #include "../platform/win32_compat.h"
 
+#if defined(__APPLE__)
+/* spu_rm_hopk.h: 0 = old stores until the init below has read SPU_RM_HOPK (safe before then) */
+int g_spu_hopk = 0;
+static int s_hopk_on = 0, s_hopk_phase = -1;
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -2595,6 +2601,21 @@ static void spu_rc_init(void)
             fprintf(stderr, "[SPU] region-merged job code (spu_merge.py): %s (%lu fn pairs from %u images; SPU_MERGE=0 off, SPU_MERGE_PHASE=0|1)\n",
                     rm == 0 ? "OFF" : rm == 1 ? "ON" : s_rm_phase ? "on in odd PS3_AB phases" : "on in even PS3_AB phases",
                     s_rm_npairs, s_rm_ntab);
+            {   /* spu_hopk.py (spu_merge.py --hopk builds only): dead write-backs at local hops skipped */
+                const char* he = getenv("SPU_RM_HOPK");
+                const char* hp = getenv("SPU_RM_HOPK_PHASE");
+                const char* hv = getenv("SPU_RM_HOPK_VERIFY");
+                int hk = (he && *he == '0') ? 0 : 1;
+                if (hk && hv && *hv == '1') hk = 2;
+                s_hopk_on = hk;
+                if (hk == 1 && hp && (*hp == '0' || *hp == '1')) {
+                    const char* ab = getenv("PS3_AB");
+                    if (ab && *ab && *ab != '0') s_hopk_phase = *hp - '0';
+                }
+                __atomic_store_n(&g_spu_hopk, s_hopk_phase >= 0 ? 0 : hk, __ATOMIC_RELAXED);
+                fprintf(stderr, "[SPU] rm hop write-back skip (SPU_RM_HOPK, --hopk builds): %s\n",
+                        hk == 0 ? "OFF" : hk == 2 ? "VERIFY (poison stores)" : s_hopk_phase >= 0 ? (s_hopk_phase ? "on in odd PS3_AB phases" : "on in even PS3_AB phases") : "ON");
+            }
         }
 #endif
         fflush(stderr);
@@ -4923,6 +4944,9 @@ void spu_ibf_memo_check(uint32_t pc, void* memo_fn, void* find_fn)
 void spu_cpu_trims_ab_phase(int phase)
 {
     (void)phase;
+#if defined(__APPLE__)
+    if (s_hopk_on == 1 && s_hopk_phase >= 0) __atomic_store_n(&g_spu_hopk, (phase & 1) == s_hopk_phase ? 1 : 0, __ATOMIC_RELAXED);
+#endif
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(SPU_DP_FPCR_OLD)
     if (s_dp_fpcr_on && s_dp_fpcr_phase >= 0) g_spu_dp_fpcr = (phase & 1) == s_dp_fpcr_phase;
 #endif
