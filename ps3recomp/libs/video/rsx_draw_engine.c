@@ -5198,6 +5198,35 @@ static void sink_end(void* user, const rsx_dispatch* r)
                     g.frames, prim, n_draw, target);
         return;
     }
+#if defined(__APPLE__)
+    /* DRAW_SKIP_PS=<hex>[,<hex>...] (Apple port, test only): drop every draw
+     * of these fragment programs (ps hash as in the engine trace), to find
+     * which program draws a given object. Up to 16 hashes. */
+    {
+        static int ns = -1;
+        static u64 skip[16];
+        if (__builtin_expect(ns < 0, 0)) {
+            int k = 0;
+            const char* e = getenv("DRAW_SKIP_PS");
+            while (e && *e && k < 16) {
+                char* end;
+                const u64 h = strtoull(e, &end, 16);
+                if (end == e) break;
+                skip[k++] = h;
+                e = (*end == ',') ? end + 1 : end;
+            }
+            if (k) fprintf(stderr, "[rsx engine] DRAW_SKIP_PS: %d program(s)\n", k);
+            ns = k;
+        }
+        for (int k = 0; k < ns; k++)
+            if (skip[k] == g.ps_hash) {
+                if (ENG_TRACING())
+                    fprintf(stderr, "[eng-trace] f%u DROP DRAW_SKIP_PS ps=%016llx n=%u tgt=s%u\n",
+                            g.frames, (unsigned long long)g.ps_hash, n_draw, target);
+                return;
+            }
+    }
+#endif
 
     if (indexed && !geo_hit) {
         if (!dc_reserve_indices(n_draw)) return;
