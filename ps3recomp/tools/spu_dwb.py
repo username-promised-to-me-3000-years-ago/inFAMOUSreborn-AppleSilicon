@@ -428,8 +428,9 @@ def _target_live(body, k, Lin, callive):
     return None
 
 
-def process(res, moddir, stats=None):
-    """rm source text -> (new text, stats). Needs spu_recomp.c (and jobmods/<name>.bin) of the module."""
+def process(res, moddir, stats=None, lean=False):
+    """rm source text -> (new text, stats). Needs spu_recomp.c (and jobmods/<name>.bin) of the module.
+    lean (--dwb-lean): F is the dropped-store body itself; no old body, no verify body, no entry dispatch."""
     Lin, callive, info, chk = analyze(moddir)
     st = dict(info, wb_lines=0, wb=0, dropped=0, fn_changed=0)
     lines = res.split('\n'); out = []; i = 0
@@ -460,6 +461,12 @@ def process(res, moddir, stats=None):
             out += lines[i:j + 1]; i = j + 1; continue
         st['fn_changed'] += 1
         P = m.group(1); name = '%s_rm_spu_func_%s' % (P, m.group(2))
+        if lean:
+            out.append(lines[i])
+            out += drop_b
+            out.append('}')
+            i = j + 1
+            continue
         live = chk.get(fa, 0); xlive = Lin.get(fa, 0) & ~live
         out.append('__attribute__((noinline)) static void %s_dwb(spu_context* ctx) {' % name)
         out += drop_b
@@ -474,7 +481,7 @@ def process(res, moddir, stats=None):
         out += body
         out.append('}')
         i = j + 1
-    if st['fn_changed']:
+    if st['fn_changed'] and not lean:
         inc = '#include "spu_rm_dwb.h"   /* spu_merge.py --dwb */'
         k = next((n for n, l in enumerate(out) if l.startswith('#include "spu_rm_')), None)
         if k is None: k = next(n for n, l in enumerate(out) if l.startswith('#include "spu_helpers_vec.h"'))
