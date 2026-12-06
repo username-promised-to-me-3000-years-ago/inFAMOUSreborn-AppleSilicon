@@ -196,6 +196,10 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 - **Codegen round 5** (`--ewb` early write-back, `--shuf1` single-TBL shufb; apps ios-base/ewb/ews-bf422c1):
   - iPhone ABCCBA (RENDER_SCALE=100): base 36.8 / 29.9, ewb 35.9 / 32.0, ews 34.4 / 31.5 flips/s.
     The phone heated through the run (37 -> 30, not linear), so no answer. Runs 20261206-195436 ... 202856-iphone-cg*.
+  - iPhone again at night, 6 min idle between runs (`ios_ab_apps_cool.sh`, `COOL=360`): base 41.5, ewb 33.6,
+    ewb 30.0 flips/s; stopped before the last base run (user needed the phone). The phone started runs 2 and 3
+    already at thermal 2: 6 min is not enough to cool it. Still no answer; needs a cold phone per side
+    (e.g. 20+ min apart) or a fan. Runs 20261206-221518, 222757, 224027-iphone-cg*.
   - iPad ABCCBA (same apps): base 47.3 / 48.6, ewb **50.5 / 50.8**, ews 50.2 / 49.4 flips/s.
     Early write-back **+2.7 fps (+5.6%)**; both ewb sides above both base sides. `--shuf1` adds nothing.
     Runs 20261206-203358 ... 210729-ipad-cg*. Exact: `--ewb-verify` 40.9e9 checks, 0 differ (12-05).
