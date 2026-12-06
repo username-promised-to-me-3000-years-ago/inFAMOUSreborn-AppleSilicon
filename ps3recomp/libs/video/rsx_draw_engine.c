@@ -299,15 +299,16 @@ static u64 eng_fnv1a(const void* data, u32 n, u64 hash)
 
 /* ---- render state -------------------------------------------------------- */
 
-void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
-                                         rsx_be_render_state* rs)
+/* sf: the decoded surface registers of rsx (rsx_dsp_get_surface). */
+static inline void eng_decode_render_state_sf(const rsx_dispatch* rsx,
+                                              rsx_be_render_state* rs,
+                                              const rsx_dsp_surface* sfp)
 {
+    const rsx_dsp_surface sf = *sfp;
     memset(rs, 0, sizeof(*rs));
     rs->alpha_test_enable = rsx_dsp_reg(rsx, M_ALPHA_TEST_ENABLE) & 1;
     rs->alpha_func   = rsx_dsp_reg(rsx, M_ALPHA_FUNC);
     rs->alpha_ref_raw = rsx_dsp_reg(rsx, M_ALPHA_REF);
-    rsx_dsp_surface sf;
-    rsx_dsp_get_surface(rsx, &sf);
     rs->alpha_ref_format = sf.color_format;
     rs->rt_fp16 = sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16;
     rs->blend_enable = rsx_dsp_reg(rsx, M_BLEND_ENABLE) & 1;
@@ -364,6 +365,14 @@ void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
         }
     }
 #endif
+}
+
+void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
+                                         rsx_be_render_state* rs)
+{
+    rsx_dsp_surface sf;
+    rsx_dsp_get_surface(rsx, &sf);
+    eng_decode_render_state_sf(rsx, rs, &sf);
 }
 
 /* The pipeline-identity fields of a render state as words, each named so
@@ -888,10 +897,9 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
  * vtable path's target_for binds by. Resolution stops at the first member
  * that cannot be created, as that path stops at the first gap. Returns how
  * many were resolved, or 0. */
-static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+static u32 eng_target_set_sf(u32 slots[RSX_BE_MAX_COLOR_TARGETS], const rsx_dsp_surface* sfp)
 {
-    rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    const rsx_dsp_surface sf = *sfp;
     /* SET_SURFACE_COLOR_TARGET 2 selects B alone; every other value starts at
      * A, and the MRT selectors add B, C and D on top of it. */
     const u32 sel = (sf.color_target == CELL_GCM_SURFACE_TARGET_1) ? 1u : 0u;
@@ -920,6 +928,13 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
         slots[n++] = slot;
     }
     return n;
+}
+
+static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+{
+    rsx_dsp_surface sf;
+    rsx_dsp_get_surface(&g.rsx, &sf);
+    return eng_target_set_sf(slots, &sf);
 }
 
 static u32 eng_current_surface(void)
@@ -2329,6 +2344,7 @@ static u32 eng_vtex_mask_full(const rsx_dispatch* r)
  * +0x18), not four full out-of-line unit decodes per draw (~1.1% of the Mac
  * RSX thread). VTEX_LEAN=0 decodes the units again (old); _PHASE; _VERIFY. */
 static eng_t7 s_t7_vtex = { "VTEX_LEAN", -2, -1, 0, 0, 0 };
+static eng_t7 s_t7_sf = { "SF_ONCE", -2, -1, 0, 0, 0 };
 static u32 eng_vtex_mask_of(const rsx_dispatch* r)
 {
     if (!eng_t7_on(&s_t7_vtex)) return eng_vtex_mask_full(r);
@@ -5505,17 +5521,40 @@ static void sink_end(void* user, const rsx_dispatch* r)
     if (!n_draw) return;
 
     rsx_be_render_state rs;
-    rsx_draw_engine_decode_render_state(&g.rsx, &rs);
-
     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+    rsx_dsp_surface sf;
+    rsx_dsp_viewport vp;
+#if defined(__APPLE__)
+    /* SF_ONCE (Apple, RSX trim 7): the surface registers decoded once for the
+     * render state, the target set and the depth lookup below, not three
+     * times (nothing between those reads writes a register). SF_ONCE=0 decodes
+     * them three times again (old); _PHASE; _VERIFY compares the three. */
+    u32 n_targets;
+    if (eng_t7_on(&s_t7_sf)) {
+        rsx_dsp_get_surface(&g.rsx, &sf);
+        eng_decode_render_state_sf(&g.rsx, &rs, &sf);
+        n_targets = eng_target_set_sf(targets, &sf);
+        if (__builtin_expect(s_t7_sf.verify, 0)) {
+            rsx_dsp_surface s2;
+            rsx_dsp_get_surface(&g.rsx, &s2);
+            eng_t7_note(&s_t7_sf, memcmp(&s2, &sf, sizeof sf) != 0);
+        }
+    } else {
+        rsx_draw_engine_decode_render_state(&g.rsx, &rs);
+        n_targets = eng_current_target_set(targets);
+        if (n_targets) rsx_dsp_get_surface(&g.rsx, &sf);
+    }
+#else
+    rsx_draw_engine_decode_render_state(&g.rsx, &rs);
     const u32 n_targets = eng_current_target_set(targets);
+#endif
     if (!n_targets) return;
     const u32 target = targets[0];
     if (ENG_TRACING()) s_trace_prev = target;
 
-    rsx_dsp_surface sf;
-    rsx_dsp_viewport vp;
+#if !defined(__APPLE__)
     rsx_dsp_get_surface(&g.rsx, &sf);
+#endif
     rsx_dsp_get_viewport(&g.rsx, &vp);
     const u32 zslot = eng_zdepth_get(sf.zeta_location, sf.zeta_offset,
                                      sf.clip_w, sf.clip_h);
