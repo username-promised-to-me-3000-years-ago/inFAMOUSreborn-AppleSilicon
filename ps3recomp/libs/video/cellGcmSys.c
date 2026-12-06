@@ -1720,6 +1720,25 @@ static void sw_bt(pthread_t pt, const char* what)
     pthread_kill(pt, SIGUSR2);
     usleep(150000);
 }
+static volatile int s_sw_on;   /* the SIGUSR2 handler is installed */
+/* Backtrace of pt if it is still a thread of this process (other modules: SPURS run flag holder).
+ * Returns 1 when dumped, 0 when pt is gone, -1 when the stall watch is off. */
+int ps3_stall_bt_if_alive(pthread_t pt, const char* what)
+{
+    if (!s_sw_on) return -1;
+    thread_act_array_t th;
+    mach_msg_type_number_t n;
+    if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) return -1;
+    int alive = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const pthread_t t = pthread_from_mach_thread_np(th[i]);
+        if (t && pthread_equal(t, pt)) alive = 1;
+    }
+    for (unsigned i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), th[i]);
+    vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)th, n * sizeof(thread_act_t));
+    if (alive) sw_bt(pt, what);
+    return alive;
+}
 /* all = every thread; else the threads above 5% CPU. */
 static void sw_threads(int all)
 {
@@ -1786,7 +1805,7 @@ static void* sw_watch(void* arg)
             stall_ms, (const void*)mh);
     u32 last = 0;
     unsigned long long t_flip = ps3_ms_now();
-    unsigned dumps = 0, total = 0;
+    unsigned dumps = 0, total = 0, all_where = 0;
     for (;;) {
         usleep(500000);
         const unsigned long long now = ps3_ms_now();
@@ -1796,8 +1815,15 @@ static void* sw_watch(void* arg)
         if (fc != last || parked || fc == 0) { last = fc; t_flip = now; dumps = 0; continue; }
         const unsigned long long age = now - t_flip;
         if (dumps >= 4 || total >= 12 || age < (unsigned long long)stall_ms + dumps * 4000ull) continue;
+        /* every thread at the first stall, and again at the first one with the frame clock in a state no
+         * full dump has shown yet (a shader stall in "FIFO drain" first, a guest hang in "idle wait" later) */
+        const int where = g_fifo_where;
+        const unsigned bit = (where >= 0 && where < 31) ? 1u << where : 1u << 31;
+        const int all = total == 0 || (dumps == 0 && !(all_where & bit));
+        if (all) all_where |= bit;
         dumps++;
-        sw_report(age, fc, total++ == 0);
+        total++;
+        sw_report(age, fc, all);
     }
     return NULL;
 }
@@ -1818,6 +1844,7 @@ static void sw_start(void)
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     sigaction(SIGUSR2, &sa, NULL);
+    s_sw_on = 1;
     pthread_t t;
     if (pthread_create(&t, NULL, sw_watch, NULL) == 0) pthread_detach(t);
 }

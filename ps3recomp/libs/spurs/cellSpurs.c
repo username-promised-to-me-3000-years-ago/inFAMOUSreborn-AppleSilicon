@@ -592,12 +592,22 @@ static u32 spurs_solo_ab_init(void)
 /* v97f: per-wid run flag -- a partition change (phase switch) must never let two kernel threads run
  * the same workload's lanes at once. Uncontended: one atomic exchange per dispatch. */
 static volatile long s_wkl_run_flag[16];
+#if defined(__APPLE__)
+/* Stall watch (cellGcmSys.c): the thread that took the run flag last, so a flag held for seconds with
+ * no lane running (the Mac title hang: main waits for the workload's contention to drop) names its
+ * holder and gets a backtrace. One store per dispatch. */
+static pthread_t s_wkl_run_owner[16];
+extern int ps3_stall_bt_if_alive(pthread_t pt, const char* what);   /* cellGcmSys.c */
+#endif
 static void spurs_wkl_run_lock(u32 wid)
 {
     if (wid >= 16) return;
     for (unsigned k = 0; __atomic_exchange_n(&s_wkl_run_flag[wid], 1, __ATOMIC_ACQUIRE); k++) {
         if (k < 64) YieldProcessor(); else SwitchToThread();
     }
+#if defined(__APPLE__)
+    s_wkl_run_owner[wid] = pthread_self();
+#endif
 }
 static void spurs_wkl_run_unlock(u32 wid)
 {
@@ -3534,6 +3544,21 @@ static void spurs_freeze_dump(const char* why)
             char b[1024]; b[0] = 0;
             spurs_pm_lane_brief(w, b, (int)sizeof b);
             if (b[0]) fprintf(stderr, "[FREEZE-SPURS]   w%u lanes:%s\n", w, b);
+#if defined(__APPLE__)
+            if (__atomic_load_n(&s_wkl_run_flag[w], __ATOMIC_SEQ_CST) && s_wkl_last_run_us[w] &&
+                now - s_wkl_last_run_us[w] > 2000000) {
+                const pthread_t o = s_wkl_run_owner[w];
+                char nm[64] = "?";
+                char what[128];
+                snprintf(what, sizeof what, "SPURS w%u run flag holder (no run for %.1f ms)", w,
+                         (now - s_wkl_last_run_us[w]) / 1000.0);
+                const int r = o ? ps3_stall_bt_if_alive(o, what) : 0;
+                if (r > 0) pthread_getname_np(o, nm, sizeof nm);
+                fprintf(stderr, "[FREEZE-SPURS]   w%u run flag held %.1f ms with no run; holder '%s' %s\n", w,
+                        (now - s_wkl_last_run_us[w]) / 1000.0, nm,
+                        r > 0 ? "(backtrace above)" : r == 0 ? "is gone (thread exited with the flag)" : "(stall watch off)");
+            }
+#endif
         }
     }
     fprintf(stderr, "[FREEZE-SPURS] ===== end =====\n");
