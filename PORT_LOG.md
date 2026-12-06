@@ -4,7 +4,10 @@ Read this first every session. Newest entry on top.
 
 ## Now
 
-- **Latest (12-05):** see entries "2026-12-05 (midday)", "(late morning)", "(morning)" and "(night)".
+- **Latest (12-06):** see entry "2026-12-06". SPU early write-back now default (iPad +5.6%, build vs build);
+  RSX round 7 (+0.3%, Mac RSX CPU -8.7%) and KNAP (+0.8%) kept; title hang probe in place (no repro in 26 runs).
+  New default build 69233da on the iPad and the iPhone.
+- **12-05:** see entries "2026-12-05 (midday)", "(late morning)", "(morning)" and "(night)".
   - Midday: RSX round 6 neutral on the iPad (kept, exact); Metal encode thread loses 0.75 fps (stays off);
     iPad is power-limited today (P cores ~1.5 GHz): total CPU per flip now matters.
   - Late morning: RSX trims round 5 (TC_DSP_VEC, DRAW_WORD_LEAN) iPad +1.1%, exact; WALK_LEAN on for iOS/tvOS (+0.3%).
@@ -179,6 +182,38 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 
 ---
 
+
+## 2026-12-06 — Early write-back +5.6%, RSX round 7, KNAP, hang probe
+
+- **RSX round 7 iPad A/B** (VTEX_LEAN, ENC_UNIT_MASK, BIND_TEX_SAME, GTEX_POOL, SF_ONCE, TSET_MEMO
+  together, both halves): A -0.02 ± 0.14, B -0.39 ± 0.21: effect **+0.19 fps (+0.3%)**, ~59-61 fps.
+  Mac RSX thread CPU per flip -8.7%. All exact (`_VERIFY=1`: 0 differ). Kept on, pushed
+  (2080c47, eee36b0, 32a3cf4, e5aa169, 11f5003, cc17c39). Runs 20261206-195559-ipad-rsx7a, 200532-ipad-rsx7b.
+- **KNAP** (9025e73, CPU round 5): an idle SPURS kernel (inst 0, not audio, not the owner of an open
+  PPU task wait) parks on its kick event for 1 ms after 3 ms without work, not 250 us naps.
+  iPad A/B both halves: A +0.65 ± 0.15, B -0.20 ± 0.17: effect **+0.43 fps (+0.8%)**. Kept on.
+  Runs 20261206-201505-ipad-knapa, 202427-ipad-knapb.
+- **Codegen round 5** (`--ewb` early write-back, `--shuf1` single-TBL shufb; apps ios-base/ewb/ews-bf422c1):
+  - iPhone ABCCBA (RENDER_SCALE=100): base 36.8 / 29.9, ewb 35.9 / 32.0, ews 34.4 / 31.5 flips/s.
+    The phone heated through the run (37 -> 30, not linear), so no answer. Runs 20261206-195436 ... 202856-iphone-cg*.
+  - iPad ABCCBA (same apps): base 47.3 / 48.6, ewb **50.5 / 50.8**, ews 50.2 / 49.4 flips/s.
+    Early write-back **+2.7 fps (+5.6%)**; both ewb sides above both base sides. `--shuf1` adds nothing.
+    Runs 20261206-203358 ... 210729-ipad-cg*. Exact: `--ewb-verify` 40.9e9 checks, 0 differ (12-05).
+  - **Early write-back is now the default** (69233da, spu_merge.py; Apple only). `--no-ewb` = the 12-05
+    output (cmp-equal on all 21 modules); the new default is cmp-equal to the old `--ewb` output.
+    `--shuf1` stays a test switch.
+- **Title hang probe** (c47d317): the stall watch now backtraces the thread that holds a stuck SPURS
+  run flag, even below 5% CPU, and `[FREEZE-SPURS]` names it. Findings so far: the stuck workload
+  (w9, inst 0) has run flag 1 and curcont 1 with no run since ~42.5 s; both are set between
+  spurs_wkl_run_lock and unlock with no early exit, so the holder sits in spu_run_policy_module or the
+  lane join. Rate ~7 in 205 headless Mac runs, 0 on iOS. Two repro runs with the probe (one with a
+  forced 8 s walker stall, `GCM_STALL_TEST`): no hang. Then 24 more short headless runs (2 at a time,
+  110 s): no hang (at the old rate, 0 of 24 has a 44% chance). Six runs had one 3 s flip gap that
+  cleared by itself: four in shader work on the frame clock (glslang, spirv-cross or Metal compile;
+  run_game.sh sets no `MSL_CACHE_DIR`, two games at once), one with the game not flipping, one unclear. Runs 20261206-2039xx ... 2101xx-hangp*. The next hang will name
+  the holder.
+- New default build ios-def-69233da (round 7, KNAP, early write-back) on the iPhone (not opened,
+  450p setting kept) and the iPad.
 
 ## 2026-12-05 (midday) — round 6 on the iPad, encode thread, iPad power limit
 
