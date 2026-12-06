@@ -3367,6 +3367,48 @@ static int spurs_kev_wait(spurs_kev* e, long long us)
     return r;
 }
 static void spurs_kev_reset(spurs_kev* e) { pthread_mutex_lock(&e->m); e->sig = 0; pthread_mutex_unlock(&e->m); }
+/* KNAP (Apple, default on; KNAP=0 = old path: no kick slot, every idle nap a usleep(SPURS_IDLE_WAIT_US)).
+ * An idle inst-0 kernel thread woke ~4000x/s from its 250 us nap to run an empty pass (iPad profile: 1.7% of all
+ * CPU in that usleep alone, plus the empty passes). With KNAP a kernel thread that found no work for KNAP_AFTER_US
+ * (default 3000) and owns no workload a PPU task wait is open on parks on its kick event for KNAP_US (default 1000)
+ * instead. The PPU task wait's kick (ps3_spurs_kick_wid at wait begin, ReadyCountStore) still wakes it at once; any
+ * other new work is seen by the next timed pass, as before, only up to KNAP_US later. No wake can be lost: the
+ * wait is timed, and a kick between the timeout and the slot claim is drained (same protocol as SPURS_KICK_APPLE).
+ * Short naps (first KNAP_AFTER_US of idle, the audio kernel, owners of a waited workload) keep the old usleep.
+ * KNAP_PHASE=0|1: on only in that PS3_AB phase parity. Long naps / kicked wakes are logged with [SPURS-KICK]. */
+static volatile int s_knap_mode = -1;   /* -1 not read, 0 off, 1 on */
+static int s_knap_phase = -1;
+static long long s_knap_after_us = 3000, s_knap_us = 1000;
+static volatile long s_knap_naps, s_knap_kicked;
+static int spurs_knap_mode(void)
+{
+    int m = __atomic_load_n(&s_knap_mode, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(m >= 0, 1)) return m;
+    const char* e = getenv("KNAP"); const char* p = getenv("KNAP_PHASE");
+    const char* a = getenv("KNAP_AFTER_US"); const char* u = getenv("KNAP_US");
+    m = (e && *e == '0') ? 0 : 1;
+    s_knap_phase = (p && *p) ? atoi(p) : -1;
+    if (a && *a) { s_knap_after_us = atoll(a); if (s_knap_after_us < 0) s_knap_after_us = 0; }
+    if (u && *u) { s_knap_us = atoll(u); if (s_knap_us < 50) s_knap_us = 50; if (s_knap_us > 16000) s_knap_us = 16000; }
+    if (__atomic_exchange_n(&s_knap_mode, m, __ATOMIC_ACQ_REL) < 0)
+        fprintf(stderr, "[spurs-kern] KNAP %s: idle kernels park %lld us on their kick event after %lld us without work (A/B parity %d)\n",
+                m ? "on" : "off (old: usleep naps)", s_knap_us, s_knap_after_us, s_knap_phase);
+    return m;
+}
+static inline int spurs_knap_on(void)
+{
+    extern volatile int g_ab_phase;
+    return spurs_knap_mode() && (s_knap_phase < 0 || (g_ab_phase & 1) == (s_knap_phase & 1));
+}
+/* 1 = a PPU task wait is open that this kernel thread may serve: on a wid it dispatched last pass, or an
+ * unattributed one (ABX 0x04); any open wait without ABX 0x04. Such a kernel keeps the short naps. */
+static inline int spurs_knap_owner_waited(u32 owned)
+{
+    if (!(g_abx & 0x04)) return g_spurs_tw_open_us != 0;
+    if (g_tw_wid_n[16] > 0) return 1;
+    for (u32 w = 0; w < 16; w++) if (((owned >> w) & 1) && g_tw_wid_n[w] > 0) return 1;
+    return 0;
+}
 #endif
 static volatile long s_kt_calls, s_kt_woke, s_kt_fallback, s_rcs_n[16], s_rcs_woke;
 static int spurs_kick_on(void)
@@ -4211,8 +4253,10 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         }
     }
 #elif defined(__APPLE__)
-    /* Opt-in (SPURS_KICK_APPLE=1): no gain on the iPad (11-11 A/B), so the default stays the timed nap. */
-    if (getenv("SPURS_KICK_APPLE") && *getenv("SPURS_KICK_APPLE") == '1') {
+    /* Opt-in (SPURS_KICK_APPLE=1): no gain on the iPad (11-11 A/B), so the default stays the timed nap.
+     * KNAP (default on) also registers a slot, but parks on it only for its long naps (k_kick_all = 0). */
+    const int k_kick_all = getenv("SPURS_KICK_APPLE") && *getenv("SPURS_KICK_APPLE") == '1';
+    if (k_kick_all || spurs_knap_mode()) {
         long slot = InterlockedIncrement(&s_kick_n) - 1;
         if (slot < SPURS_KICK_MAX) { spurs_kev_init(&s_kick_kev[slot]); kick_slot = (int)slot; }
     }
@@ -4309,6 +4353,13 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 if (!t_kr) t_kr = now.QuadPart;
                 else if (now.QuadPart - t_kr >= s_freq * 10) {
                     long w = InterlockedExchange(&s_kick_woke, 0), c = InterlockedExchange(&s_kick_calls, 0);
+#if defined(__APPLE__)
+                    if (!k_kick_all) {   /* KNAP only: its long naps and how many a kick ended */
+                        const long kn = InterlockedExchange(&s_knap_naps, 0), kk = InterlockedExchange(&s_knap_kicked, 0);
+                        fprintf(stderr, "[SPURS-KICK] 10s: KNAP %ld long naps (%ld ended by a kick); %ld polls woke %ld parked kernel threads (%ld threads registered)\n",
+                                kn, kk, c, w, s_kick_n);
+                    } else
+#endif
                     fprintf(stderr, "[SPURS-KICK] 10s: %ld polls woke %ld parked kernel threads (%ld threads registered, ab phase %d)\n",
                             c, w, s_kick_n, g_ab_mask);
                     t_kr = now.QuadPart;
@@ -4399,12 +4450,18 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                     }
                 }
 #elif defined(__APPLE__)
-                else if (kick_slot >= 0 && wait_us > 0) {
+                else if (kick_slot >= 0 && wait_us > 0 &&
+                         (k_kick_all || ((int)(si - s_inst) != 1 && spurs_knap_on() &&
+                                         now.QuadPart - t_last_busy >= s_knap_after_us * s_freq / 1000000 &&
+                                         !spurs_knap_owner_waited(k_owned)))) {
                     /* same protocol as the Windows block above */
+                    const int knap = !k_kick_all;
+                    if (knap) { wait_us = s_knap_us; InterlockedIncrement(&s_knap_naps); }
                     InterlockedExchange(&s_kick_waiting[kick_slot], 1);
                     InterlockedIncrement(&s_kick_parked);
                     const int r = spurs_kev_wait(&s_kick_kev[kick_slot], wait_us);
                     InterlockedDecrement(&s_kick_parked);
+                    if (r && knap) InterlockedIncrement(&s_knap_kicked);
                     if (!r && InterlockedExchange(&s_kick_waiting[kick_slot], 0) == 0)
                         spurs_kev_reset(&s_kick_kev[kick_slot]);   /* a kicker claimed the slot after the timeout */
                 }
