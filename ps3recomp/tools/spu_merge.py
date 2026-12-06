@@ -37,9 +37,12 @@ Not with --hopk. Lean drops (default since 12-05, iPad build vs build +2.9 %, tw
 with no old body beside it (no entry dispatch, no SPU_RM_DWB / _PHASE / _VERIFY: compile-time only; verify with a
 --dwb build). --no-dwb: no drops (the old output). --dwb-lean is still accepted (no effect). The old test forms
 --hopk, --no-flush and --no-cold leave the drops out unless --dwb is given, so their output stays as it was.
---ewb (Apple test): early write-back (spu_ewb.py, last pass): a dirty register is stored right after its definition
-when every path from there reaches a kept write-back of it first, and the write-backs it makes redundant go; the
-value no longer has to stay in a host register or a stack slot until the hop / exit / call. Compile-time only.
+Early write-back (spu_ewb.py, last pass; default since 12-06 with the lean drops, iPad build vs build +5.6 %,
+ABCCBA): a dirty register is stored right after its definition when every path from there reaches a kept write-back
+of it first, and the write-backs it makes redundant go; the value no longer has to stay in a host register or a
+stack slot until the hop / exit / call. Compile-time only. --no-ewb: the 12-05 output (lean drops, no early
+write-back). --ewb still forces it (e.g. with --no-dwb or --dwb, which leave it out by themselves, as do --hopk,
+--no-flush and --no-cold, so their output stays as it was).
 --ewb-verify: same, each removed write-back becomes a check (logs "[ewb] <module>: N checked, M differ"). Not with --hopk.
 --shuf1 (Apple test): shufb with both sources the same register is emitted as spu_shufb1(a, c) (spu_helpers_vec.h:
 one TBL on a instead of TBL2 on the pair {a, a}; same result for every control byte, tests/test_spu_shufb1.c).
@@ -48,7 +51,7 @@ SPU_XFER as a function exit), spu_ibfast.py, spu_v200.py.
 
 Output: spu_recomp_rm.c beside spu_recomp.c, symbols <P>_rm_spu_*, pairs handed to the runtime with
 spu_rm_add_pairs (spu_channels.c; SPU_MERGE=0 serves the rc twin instead, SPU_MERGE_PHASE=0|1 for A/B).
-Usage: spu_merge.py <module dir> [--cap LINES] [--max N] [--no-chains] [--no-flush] [--no-cold] [--hopk] [--no-hotl] [--hdl] [--dwb] [--no-dwb] [--ewb] [--ewb-verify] [--shuf1] [--stats] [--heads]
+Usage: spu_merge.py <module dir> [--cap LINES] [--max N] [--no-chains] [--no-flush] [--no-cold] [--hopk] [--no-hotl] [--hdl] [--dwb] [--no-dwb] [--ewb] [--no-ewb] [--ewb-verify] [--shuf1] [--stats] [--heads]
 Chains (default since 12-05): single-entry regions, so straight-line chains of pieces merge too (more code;
 iPad in-run A/B +1.1 % and +1.4 % over loop regions only). --no-chains: loop regions only (the first form).
 --chains is still accepted (no effect).
@@ -324,7 +327,9 @@ def main():
     # The old test forms (--hopk, --no-flush, --no-cold) keep their old output unless --dwb is given.
     DWB_LEAN = '--dwb' not in a
     DWB = '--dwb' in a or not ('--no-dwb' in a or '--hopk' in a or '--no-flush' in a or '--no-cold' in a)
-    EWB = 2 if '--ewb-verify' in a else 1 if '--ewb' in a else 0
+    # early write-back: default since 12-06 on the lean-drop output; --no-ewb = the 12-05 output. The other forms
+    # (--no-dwb, --dwb, --hopk, --no-flush, --no-cold) leave it out unless --ewb is given.
+    EWB = 2 if '--ewb-verify' in a else 1 if ('--ewb' in a or (DWB and DWB_LEAN and '--no-ewb' not in a)) else 0
     SHUF1 = '--shuf1' in a
     FLUSH_HOPS = '--no-flush' not in a
     COLD_FB = '--no-cold' not in a
