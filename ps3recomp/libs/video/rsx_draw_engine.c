@@ -780,6 +780,9 @@ static const void* eng_rscale_seed(const void* seed, u32* row, u32 w, u32 h, u32
 /* The colour target for this (location, offset), created or reallocated when
  * the size or format moved. Returns a slot index, or ENG_INVALID.
  * rsx_live_draw.c's surface_get (2605-2690). */
+#if defined(__APPLE__)
+static u32 s_surf_gen = 1;   /* TSET_MEMO: bumped by every eng_surface_get that is not a plain hit */
+#endif
 static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
                           rsx_be_format want_fmt)
 {
@@ -804,6 +807,10 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
             slot = i;
             break;
         }
+#if defined(__APPLE__)
+    s_surf_gen++;   /* TSET_MEMO: anything past the plain hit may change the table */
+    if (!s_surf_gen) s_surf_gen = 1;
+#endif
 
     /* Never destroy a usable render target because one malformed command
      * decoded a guest pointer as clip dimensions. */
@@ -5455,6 +5462,48 @@ static int eng_fx_skip(void)
 }
 #endif
 
+#if defined(__APPLE__)
+/* TSET_MEMO (Apple, RSX trim 7; with SF_ONCE): the target set of the last
+ * draw is taken again when every input of eng_target_set_sf is the same --
+ * the surface fields it reads, g.width/height and the current render scale
+ * -- and no eng_surface_get since then went past a plain hit (s_surf_gen;
+ * only that path and engine shutdown change the surface table's identity
+ * fields). A plain hit has no side effect, so the scan over the surface
+ * table (up to 64 entries, per target, per draw) is skipped. TSET_MEMO=0
+ * scans every draw (old); _PHASE; _VERIFY scans too and compares. */
+static eng_t7 s_t7_tset = { "TSET_MEMO", -2, -1, 0, 0, 0 };
+static struct { u32 key[15]; u32 gen, n; u32 slots[RSX_BE_MAX_COLOR_TARGETS]; } s_tsm;
+static u32 eng_target_set_memo(u32 slots[RSX_BE_MAX_COLOR_TARGETS], const rsx_dsp_surface* sf)
+{
+    u32 k[15];
+    k[0] = sf->color_target; k[1] = sf->color_format; k[2] = sf->clip_w; k[3] = sf->clip_h;
+    for (u32 i = 0; i < 4; i++) { k[4 + i] = sf->color_location[i]; k[8 + i] = sf->color_offset[i]; }
+    k[12] = g.width; k[13] = g.height; k[14] = (u32)eng_rs_k_now();
+    if (s_tsm.gen == s_surf_gen && !memcmp(k, s_tsm.key, sizeof k)) {
+        const u32 n = s_tsm.n;
+        memcpy(slots, s_tsm.slots, sizeof s_tsm.slots);
+        if (__builtin_expect(s_t7_tset.verify, 0)) {
+            u32 v[RSX_BE_MAX_COLOR_TARGETS];
+            const u32 vn = eng_target_set_sf(v, sf);
+            eng_t7_note(&s_t7_tset, vn != n || memcmp(v, slots, n * sizeof v[0]) != 0);
+        }
+        return n;
+    }
+    const u32 g0 = s_surf_gen;
+    memset(slots, 0, RSX_BE_MAX_COLOR_TARGETS * sizeof slots[0]);
+    const u32 n = eng_target_set_sf(slots, sf);
+    if (s_surf_gen == g0) {
+        memcpy(s_tsm.key, k, sizeof k);
+        memcpy(s_tsm.slots, slots, sizeof s_tsm.slots);
+        s_tsm.n = n;
+        s_tsm.gen = g0;
+    } else {
+        s_tsm.gen = 0;
+    }
+    return n;
+}
+#endif
+
 static void sink_end(void* user, const rsx_dispatch* r)
 {
     (void)user; (void)r;
@@ -5533,7 +5582,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
     if (eng_t7_on(&s_t7_sf)) {
         rsx_dsp_get_surface(&g.rsx, &sf);
         eng_decode_render_state_sf(&g.rsx, &rs, &sf);
-        n_targets = eng_target_set_sf(targets, &sf);
+        n_targets = eng_t7_on(&s_t7_tset) ? eng_target_set_memo(targets, &sf)
+                                          : eng_target_set_sf(targets, &sf);
         if (__builtin_expect(s_t7_sf.verify, 0)) {
             rsx_dsp_surface s2;
             rsx_dsp_get_surface(&g.rsx, &s2);
@@ -6167,6 +6217,10 @@ void rsx_draw_engine_shutdown(void)
     const rsx_draw_backend* be = g.be;
     memset(&g, 0, sizeof g);
     g.be = be;
+#if defined(__APPLE__)
+    s_surf_gen++;   /* TSET_MEMO: the table is gone */
+    if (!s_surf_gen) s_surf_gen = 1;
+#endif
 }
 
 void rsx_draw_engine_method(u32 method, u32 arg)
