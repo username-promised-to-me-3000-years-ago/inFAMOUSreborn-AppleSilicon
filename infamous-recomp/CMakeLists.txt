@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(inFamousRecomp
-    VERSION 0.1.1
+    VERSION 0.2.0
     LANGUAGES C CXX
     DESCRIPTION "inFamous (BCES00220) static recompilation project"
 )
