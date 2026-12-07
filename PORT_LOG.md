@@ -4,7 +4,8 @@ Read this first every session. Newest entry on top.
 
 ## Now
 
-- **Latest (12-06):** see entry "2026-12-06". SPU early write-back now default (iPad +5.6%, build vs build);
+- **12-07:** v0.2.0 released (see entry "2026-12-07"); Apple TV speed estimated from iPhone data.
+- **12-06:** see entry "2026-12-06". SPU early write-back now default (iPad +5.6%, build vs build);
   RSX round 7 (+0.3%, Mac RSX CPU -8.7%) and KNAP (+0.8%) kept; title hang probe in place (no repro in 26 runs).
   New default build 69233da on the iPad and the iPhone.
 - **12-05:** see entries "2026-12-05 (midday)", "(late morning)", "(morning)" and "(night)".
@@ -20,9 +21,9 @@ Read this first every session. Newest entry on top.
   - Memory growth in long play fixed (6eaf43e, `ENG_ARPOOL`): iPad footprint flat over 21 min.
   - Windows fixes ready as diffs, not applied (need the user's OK): `$WORK_DIR/windows-pending/`.
   - Needs the user's OK (Windows): D3D12 BIASED alpha expand, event-flag timed wait.
-- **End-user release:** v0.1.1 is on GitHub (11-15, IPA + Mac zip, user's
-  choice; v0.1.0 release deleted; see entries "Release v0.1.1" and
-  "First GitHub release"). Prebuilt Mac app and iPad .ipa with no game
+- **End-user release:** v0.2.0 is on GitHub (12-07, IPA + Mac zip; see entry
+  "2026-12-07"). Before: v0.1.1 (11-15; v0.1.0 release deleted; see entries
+  "Release v0.1.1" and "First GitHub release"). Prebuilt Mac app and iPad .ipa with no game
   files. The player picks their own disc image or game folder at first
   start; the app unpacks it, decrypts EBOOT.BIN and checks it. See entry
   "End-user release: in-app disc import". Make the files with
@@ -182,6 +183,33 @@ Table: `python3.12 $WORK_DIR/tools/speed_table.py`.
 
 ---
 
+
+## 2026-12-07 — Release v0.2.0; Apple TV estimate
+
+- User asked: push to the public repo and release it as 0.2.0.
+- `project(VERSION 0.2.0)`. Rebuilt `build-mac-release` (now with save states:
+  `$WORK_DIR/rel/build_mac_rel.sh`, macOS 13.0, system libs only) and `build-ios-ss`
+  (`$WORK_DIR/rel/build_ios_rel.sh`). `release_apple.sh 0.2.0 $WORK_DIR/dist/0.2.0`:
+  game-file check clean; IPA has only the two kernel entitlements.
+- Mac smoke test of the release binary (headless, muted, 160 s): menu-script save at 75 s,
+  load at 90 s (restart in place), play goes on, no stall reports
+  (`runs/20261207-091703-rel020-smoke`).
+- `publish_apple_port.py` fix: the copy's parent is now `git merge-base origin/main apple-port`.
+  Upstream's main moved to 06a6555; the old script would have parented on it and undone
+  upstream's commits. The copy still matches the public history (fast-forward).
+- Public main fe69bea → cbf8846 (122 new commits, leak check clean), tag v0.2.0,
+  GitHub release v0.2.0 (Latest): IPA 59.7 MB, Mac zip 60.9 MB, SHA256SUMS,
+  THIRD_PARTY_NOTICES. Notes: speed as fps before → after (iPhone 450p warm ~30 → 46,
+  720p warm 28 → 30–37; iPad step gains added up ~+10 fps), Frame rate setting, live
+  Resolution, Stats, shader cache/prewarm/lookahead, Resume prompt, Mac save states,
+  analog L2/R2 on touch, brightness / grey ring / memory growth / sync fixes.
+- **Apple TV estimate** (scaled from iPhone 16 Pro, not a run): Apple TV 4K 2026 (A19,
+  2 P + 3 E cores, one E core off; app limit 2 GB): CPU and GPU about equal to the
+  iPhone 16 Pro, so ~40–42 fps at 720p, ~45 at 450p, held if the box does not heat like
+  the phone. A15 box ~27 fps (720p), A12 box ~14 fps. Memory: iPad peak with the tvOS
+  sizes (memo 96 MB, stage 32 MB) 1,567 MB, under 2 GB. Never use the iPad for speed.
+- Speed pages: iPhone dashboard `runs` dataset rows 47–57 (12-04 plays, 12-06 runs);
+  speed tracker milestones to 12-06 (`$WORK_DIR/perf/milestones.csv`).
 
 ## 2026-12-06 — Early write-back +5.6%, RSX round 7, KNAP, hang probe
 
